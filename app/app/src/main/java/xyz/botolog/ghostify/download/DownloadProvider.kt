@@ -43,13 +43,19 @@ class DownloadProvider private constructor(
     /** Builds the Chaquopy-backed [TrackDownloader] with the real bridge + store. */
     private fun buildWiredDownloader(): TrackDownloader {
         val db = xyz.botolog.ghostify.data.db.AppDatabase.get(app)
-        return SpotdlTrackDownloader(
+        val spotdl = SpotdlTrackDownloader(
             ChaquopySpotdlCall(
                 bridge = xyz.botolog.ghostify.trackdownload.TrackDownloadBridge(),
                 musicStore = sharedMusicStore,
                 settings = xyz.botolog.ghostify.data.repo.SettingsRepository(db.settingDao()),
             )
         )
+        val mstream = MStreamTrackDownloader(
+            settings = settingsRepo,
+            credentialStore = xyz.botolog.ghostify.mstream.AndroidMStreamCredentialStore(app),
+            musicStore = sharedMusicStore,
+        )
+        return SourceAwareTrackDownloader(spotdl, mstream)
     }
 
     /**

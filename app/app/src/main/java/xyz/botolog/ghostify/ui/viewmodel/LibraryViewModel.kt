@@ -6,14 +6,21 @@ import xyz.botolog.ghostify.data.repo.PlaylistRepository
 import xyz.botolog.ghostify.download.DownloadManager
 import xyz.botolog.ghostify.download.DownloadProgress
 import xyz.botolog.ghostify.download.DownloadRunState
+import xyz.botolog.ghostify.mstream.MStreamException
+import xyz.botolog.ghostify.mstream.MStreamRefreshBus
+import xyz.botolog.ghostify.mstream.MStreamSyncController
+import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.ui.contract.LibraryContract
 import xyz.botolog.ghostify.ui.contract.LibraryContract.LibraryUiState
 import xyz.botolog.ghostify.ui.model.PlaylistUi
 import xyz.botolog.ghostify.ui.model.PlaylistStatus as UiPlaylistStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
@@ -40,13 +47,22 @@ class LibraryViewModel(
     private val repo: PlaylistRepository,
     private val downloads: DownloadManager,
     private val deletion: DeletePlaylistUseCase,
+    private val settings: SettingsRepository? = null,
+    private val mstreamSync: MStreamSyncController? = null,
 ) : ContractViewModel(), LibraryContract {
 
     private val _state = MutableStateFlow(LibraryUiState())
     override val state: StateFlow<LibraryUiState> = _state.asStateFlow()
 
+    private val _restoreStarted = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    override val restoreStarted: SharedFlow<String> = _restoreStarted.asSharedFlow()
+
     init {
         Timber.i("LibraryViewModel: init")
+        launch { loadServerPlaylists() }
+        launch {
+            MStreamRefreshBus.requests.collect { loadServerPlaylists() }
+        }
         launch {
             repo.observePlaylists()
                 .flatMapLatest { playlists ->
@@ -96,6 +112,125 @@ class LibraryViewModel(
     override fun shutdownApp() {
         Timber.i("LibraryViewModel.shutdownApp: START")
         android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
+    override fun refreshServerPlaylists() {
+        Timber.i("LibraryViewModel.refreshServerPlaylists: START")
+        launch { loadServerPlaylists() }
+    }
+
+    override fun restoreServerPlaylist(name: String) {
+        Timber.i("LibraryViewModel.restoreServerPlaylist: START name=$name")
+        launch {
+            if (_state.value.restoringServerPlaylist != null) return@launch
+            _state.update {
+                it.copy(
+                    restoringServerPlaylist = name,
+                    serverPlaylistsError = null,
+                )
+            }
+            val controller = mstreamSync
+            if (controller == null) {
+                _state.update {
+                    it.copy(
+                        restoringServerPlaylist = null,
+                        serverPlaylistsError = "mStream is not configured.",
+                    )
+                }
+                return@launch
+            }
+            try {
+                val result = controller.prepareRestorePlaylist(name)
+                downloads.downloadAll(result.playlistId)
+                _state.update {
+                    it.copy(
+                        restoringServerPlaylist = null,
+                        serverPlaylists = it.serverPlaylists.filterNot { item -> item.name == name },
+                    )
+                }
+                _restoreStarted.emit(result.playlistId)
+                loadServerPlaylists()
+            } catch (e: MStreamException) {
+                _state.update {
+                    it.copy(
+                        restoringServerPlaylist = null,
+                        serverPlaylistsError = e.userMessage(),
+                    )
+                }
+            } catch (e: Exception) {
+                Timber.e(e, "LibraryViewModel.restoreServerPlaylist: FAILED")
+                _state.update {
+                    it.copy(
+                        restoringServerPlaylist = null,
+                        serverPlaylistsError = e.message ?: "Could not restore the playlist.",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Loads the server-only playlists when mStream sync is configured and enabled. */
+    private suspend fun loadServerPlaylists() {
+        val controller = mstreamSync
+        val settingsRepository = settings
+        if (controller == null || settingsRepository == null) {
+            _state.update {
+                it.copy(
+                    serverPlaylists = emptyList(),
+                    serverPlaylistsEnabled = false,
+                    serverPlaylistsLoading = false,
+                )
+            }
+            return
+        }
+        val enabled = runCatching { settingsRepository.getMStreamEnabled() }.getOrDefault(false)
+        val configured = runCatching {
+            settingsRepository.getMStreamUrl().isNotBlank() &&
+                settingsRepository.getMStreamUsername().isNotBlank()
+        }.getOrDefault(false)
+        if (!enabled || !configured) {
+            _state.update {
+                it.copy(
+                    serverPlaylists = emptyList(),
+                    serverPlaylistsEnabled = false,
+                    serverPlaylistsLoading = false,
+                    serverPlaylistsError = null,
+                )
+            }
+            return
+        }
+        _state.update {
+            it.copy(
+                serverPlaylistsEnabled = true,
+                serverPlaylistsLoading = true,
+                serverPlaylistsError = null,
+            )
+        }
+        try {
+            val serverPlaylists = controller.listPlaylists()
+                .filterNot { it.alreadyInLibrary }
+            _state.update {
+                it.copy(
+                    serverPlaylists = serverPlaylists,
+                    serverPlaylistsLoading = false,
+                )
+            }
+        } catch (e: MStreamException) {
+            _state.update {
+                it.copy(
+                    serverPlaylistsLoading = false,
+                    serverPlaylistsError = e.userMessage(),
+                )
+            }
+        } catch (e: Exception) {
+            Timber.w(e, "LibraryViewModel.loadServerPlaylists: FAILED")
+            _state.update {
+                it.copy(
+                    serverPlaylistsLoading = false,
+                    serverPlaylistsError = e.message ?: "Could not load server playlists.",
+                )
+            }
+        }
     }
 
     /**

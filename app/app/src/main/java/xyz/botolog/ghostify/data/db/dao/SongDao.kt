@@ -370,6 +370,10 @@ interface SongDao {
     @Query("UPDATE songs SET cover_art_local_path = :path WHERE id = :songId")
     suspend fun updateCoverArtLocalPath(songId: String, path: String?)
 
+    /** Records the server virtual path for a song that exists on mStream. */
+    @Query("UPDATE songs SET mstream_filepath = :filepath WHERE id = :songId")
+    suspend fun updateMstreamFilepath(songId: String, filepath: String?)
+
     /**
      * Writes the user-editable display metadata of a single song.
      *
@@ -499,5 +503,7 @@ data class SongDownloadRow(
     val error: String?,
     val status: SongStatus,
     val position: Int,
+    val bitrate: Int? = null,
+    @ColumnInfo(name = "mstream_filepath") val mstreamFilepath: String? = null,
 )
 

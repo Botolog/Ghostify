@@ -12,11 +12,15 @@ enum class PlaylistOrigin {
     SPOTIFY,
 
     /** Playlist sourced from a YouTube channel or playlist URL. */
-    YOUTUBE;
+    YOUTUBE,
+
+    /** Playlist restored from the user's mStream server. */
+    MSTREAM;
 
     companion object {
 
         private const val WIRE_YOUTUBE = "YOUTUBE"
+        private const val WIRE_MSTREAM = "MSTREAM"
 
         /**
          * Parses the wire representation (e.g. from the database) into
@@ -24,6 +28,7 @@ enum class PlaylistOrigin {
          */
         fun fromWire(value: String?): PlaylistOrigin = when (value) {
             WIRE_YOUTUBE -> YOUTUBE
+            WIRE_MSTREAM -> MSTREAM
             else -> SPOTIFY
         }
     }

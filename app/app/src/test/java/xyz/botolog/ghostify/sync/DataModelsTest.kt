@@ -113,8 +113,8 @@ class DataModelsTest {
     // ══════════════════════════════════════════════════════════════════════
 
     @Test
-    fun playlistOriginHasTwoValues() {
-        assertEquals(2, PlaylistOrigin.values().size)
+    fun playlistOriginHasThreeValues() {
+        assertEquals(3, PlaylistOrigin.values().size)
     }
 
     @Test
@@ -127,18 +127,21 @@ class DataModelsTest {
     fun playlistOriginContainsAllExpectedValues() {
         assertEquals(PlaylistOrigin.SPOTIFY, PlaylistOrigin.valueOf("SPOTIFY"))
         assertEquals(PlaylistOrigin.YOUTUBE, PlaylistOrigin.valueOf("YOUTUBE"))
+        assertEquals(PlaylistOrigin.MSTREAM, PlaylistOrigin.valueOf("MSTREAM"))
     }
 
     @Test
     fun playlistOriginNameMatchesExpected() {
         assertEquals("SPOTIFY", PlaylistOrigin.SPOTIFY.name)
         assertEquals("YOUTUBE", PlaylistOrigin.YOUTUBE.name)
+        assertEquals("MSTREAM", PlaylistOrigin.MSTREAM.name)
     }
 
     @Test
     fun playlistOriginOrdinalMatchesDefinitionOrder() {
         assertEquals(0, PlaylistOrigin.SPOTIFY.ordinal)
         assertEquals(1, PlaylistOrigin.YOUTUBE.ordinal)
+        assertEquals(2, PlaylistOrigin.MSTREAM.ordinal)
     }
 
     @Test

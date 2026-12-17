@@ -34,6 +34,8 @@ data class SongRecord(
     val durationMs: Long = 0,
     val coverUrl: String? = null,
     val coverArtLocalPath: String? = null,
+    val bitrate: Int? = null,
+    val mstreamFilepath: String? = null,
 ) {
     /**
      * True when this track originated from a YouTube playlist.

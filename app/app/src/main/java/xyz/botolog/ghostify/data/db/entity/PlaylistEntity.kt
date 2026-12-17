@@ -75,6 +75,10 @@ data class PlaylistEntity(
 
     @ColumnInfo(name = "sort_descending", defaultValue = "0")
     val sortDescending: Boolean = false,
+
+    /** Name of the linked mStream server playlist, when this playlist has been synced. */
+    @ColumnInfo(name = "mstream_playlist_name")
+    val mstreamPlaylistName: String? = null,
 ) {
     companion object {
 

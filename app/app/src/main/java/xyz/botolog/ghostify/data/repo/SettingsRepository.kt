@@ -49,6 +49,18 @@ class SettingsRepository(private val settingDao: SettingDao) {
         /** Preference key for the global UI scale (browser-zoom style, e.g. "1.0"). */
         const val KEY_APP_SCALE = "app_scale"
 
+        /** Preference key for the mStream server base URL. */
+        const val KEY_MSTREAM_URL = "mstream_server_url"
+
+        /** Preference key for the mStream account username. */
+        const val KEY_MSTREAM_USERNAME = "mstream_username"
+
+        /** Preference key for enabling automatic mStream sync. */
+        const val KEY_MSTREAM_ENABLED = "mstream_sync_enabled"
+
+        /** Preference key for the selected mStream library (vpath). */
+        const val KEY_MSTREAM_LIBRARY = "mstream_library"
+
         // ── Defaults ──────────────────────────────────────────────────
 
         /** Default storage directory name. */
@@ -551,6 +563,58 @@ class SettingsRepository(private val settingDao: SettingDao) {
     suspend fun setAppScale(value: Float) {
         Timber.i("SettingsRepository.setAppScale: value=$value")
         set(KEY_APP_SCALE, clampAppScale(value).toString())
+    }
+
+    // ── mStream server sync ───────────────────────────────────────────
+
+    /** Observes the configured mStream server base URL. */
+    fun observeMStreamUrl(): Flow<String> =
+        observe(KEY_MSTREAM_URL, "")
+
+    /** One-shot fetch of the configured mStream server base URL. */
+    suspend fun getMStreamUrl(): String = get(KEY_MSTREAM_URL, "")
+
+    /** Persists the mStream server base URL (trimmed). */
+    suspend fun setMStreamUrl(value: String) {
+        set(KEY_MSTREAM_URL, value.trim())
+    }
+
+    /** Observes the configured mStream username. */
+    fun observeMStreamUsername(): Flow<String> =
+        observe(KEY_MSTREAM_USERNAME, "")
+
+    /** One-shot fetch of the configured mStream username. */
+    suspend fun getMStreamUsername(): String = get(KEY_MSTREAM_USERNAME, "")
+
+    /** Persists the mStream username (trimmed). */
+    suspend fun setMStreamUsername(value: String) {
+        set(KEY_MSTREAM_USERNAME, value.trim())
+    }
+
+    /** Observes whether mStream sync is enabled. */
+    fun observeMStreamEnabled(): Flow<Boolean> =
+        observe(KEY_MSTREAM_ENABLED, "false")
+            .map { parseBooleanSetting(it, false) }
+
+    /** One-shot fetch of the mStream sync-enabled flag. */
+    suspend fun getMStreamEnabled(): Boolean =
+        parseBooleanSetting(get(KEY_MSTREAM_ENABLED, "false"), false)
+
+    /** Persists the mStream sync-enabled flag. */
+    suspend fun setMStreamEnabled(value: Boolean) {
+        set(KEY_MSTREAM_ENABLED, value.toString())
+    }
+
+    /** Observes the selected mStream library (vpath) name. */
+    fun observeMStreamLibrary(): Flow<String> =
+        observe(KEY_MSTREAM_LIBRARY, "")
+
+    /** One-shot fetch of the selected mStream library (vpath) name. */
+    suspend fun getMStreamLibrary(): String = get(KEY_MSTREAM_LIBRARY, "")
+
+    /** Persists the selected mStream library (vpath) name. */
+    suspend fun setMStreamLibrary(value: String) {
+        set(KEY_MSTREAM_LIBRARY, value.trim())
     }
 
     // ── Private helpers ───────────────────────────────────────────────

@@ -71,6 +71,46 @@ logger = logging.getLogger("ghostify_dl")
 
 _MODULES: Dict[str, Any] = {}
 
+#: Path to a bundled JavaScript runtime (QuickJS `qjs`) configured at app boot.
+#: yt-dlp 2026.x needs a JS runtime to solve YouTube's n/sig challenges.
+_JS_RUNTIME_PATH: Optional[str] = None
+
+
+def configure_js_runtime(path: Any) -> Dict[str, Any]:
+    """Record the bundled JS runtime executable used by yt-dlp.
+
+    Called from Kotlin after the APK's native library directory is available.
+    Returns a small status dict so the caller can log/diagnose; never raises.
+    """
+    global _JS_RUNTIME_PATH
+    try:
+        candidate = os.path.abspath(str(path)) if path else ""
+    except Exception:  # noqa: BLE001 - diagnostics only
+        candidate = ""
+    if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        _JS_RUNTIME_PATH = candidate
+        logger.info("Configured YouTube JS runtime: %s", candidate)
+        return {"configured": True, "path": candidate}
+    _JS_RUNTIME_PATH = None
+    logger.warning("YouTube JS runtime not configured (path=%r)", candidate)
+    return {"configured": False, "path": candidate}
+
+
+def _js_runtime_ytdlp_options() -> Dict[str, Any]:
+    """yt-dlp options selecting the configured QuickJS runtime, or {}."""
+    if not _JS_RUNTIME_PATH:
+        return {}
+    return {"js_runtimes": {"quickjs": {"path": _JS_RUNTIME_PATH}}}
+
+
+def _js_runtime_ytdlp_args(yt_dlp_args: Optional[str]) -> str:
+    """Append yt-dlp's ``--js-runtimes quickjs:<path>`` when configured."""
+    args = (yt_dlp_args or "").strip()
+    if not _JS_RUNTIME_PATH or "--js-runtimes" in args:
+        return args
+    flag = f"--js-runtimes quickjs:{_JS_RUNTIME_PATH}"
+    return f"{args} {flag}".strip()
+
 
 def _patch_chaquopy_asset_path() -> bool:
     """Make Chaquopy 17's ``AssetPath`` an ``os.PathLike``.
@@ -621,13 +661,17 @@ def fetch_playlist_youtube(
 def _fetch_youtube_impl(url: str) -> Dict[str, Any]:
     from yt_dlp import YoutubeDL
 
+    # Do not pin extractor_args.youtube.player_client here: YouTube retires
+    # clients frequently, and yt-dlp's per-release defaults pick currently
+    # working clients. Pinning old clients is what caused
+    # "Requested format is not available".
     yt_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "extract_flat": True,
-        "extractor_args": {"youtube": {"player_client": ["android", "web", "ios"]}},
     }
+    yt_opts.update(_js_runtime_ytdlp_options())
     with YoutubeDL(yt_opts) as ydl:
         info = ydl.extract_info(url, download=False)
 
@@ -1909,38 +1953,86 @@ def build_app_meta(song: Any) -> Dict[str, Any]:
     }
 
 
+def _coerce_meta_dict(meta: Any) -> Optional[Dict[str, Any]]:
+    """Normalize bridge-passed *meta* into a plain Python dict.
+
+    On Android, Chaquopy passes Kotlin ``Map``/``List`` objects as opaque Java
+    proxies rather than Python ``dict``/``list``. The Kotlin bridge sends a
+    ``LinkedHashMap`` (with an ``ArrayList`` for artists), so unwrap Java
+    containers explicitly instead of rejecting them with ``isinstance``.
+    """
+    if isinstance(meta, dict):
+        return meta
+    if meta is None:
+        return None
+    entry_set = getattr(meta, "entrySet", None)
+    if callable(entry_set):
+        try:
+            result: Dict[str, Any] = {}
+            iterator = entry_set().iterator()
+            while iterator.hasNext():
+                entry = iterator.next()
+                result[str(entry.getKey())] = entry.getValue()
+            return result
+        except Exception:  # noqa: BLE001 - fall through to other containers
+            logger.debug("Could not coerce Java Map metadata", exc_info=True)
+    items = getattr(meta, "items", None)
+    if callable(items):
+        try:
+            return {str(key): value for key, value in items()}
+        except Exception:  # noqa: BLE001 - unusable metadata
+            logger.debug("Could not coerce mapping metadata", exc_info=True)
+    return None
+
+
+def _coerce_meta_artists(raw_artists: Any) -> Optional[List[str]]:
+    """Normalize the artists field from a Python or Chaquopy Java container."""
+    if isinstance(raw_artists, str):
+        artists = [part.strip() for part in raw_artists.split(";") if part.strip()]
+        return artists or None
+    if not isinstance(raw_artists, (list, tuple)):
+        # Chaquopy Java List proxy exposes toArray() returning a jarray, which
+        # implements Python's sequence protocol.
+        to_array = getattr(raw_artists, "toArray", None)
+        if not callable(to_array):
+            return None
+        try:
+            raw_artists = list(to_array())
+        except Exception:  # noqa: BLE001 - unusable artists container
+            logger.debug("Could not coerce Java List artists", exc_info=True)
+            return None
+    if not isinstance(raw_artists, (list, tuple)):
+        return None
+    artists = [part for part in raw_artists if isinstance(part, str) and part.strip()]
+    return artists or None
+
+
 def _build_song_from_meta(meta: Any, url: str) -> Optional[Any]:
     """Build a Song from bridge-passed *meta*, or None when unusable.
 
     Single implementation behind both :meth:`TrackDownloader._song_from_meta`
     and :func:`preview_app_selection`, so the demo preview and the device
-    download path can never drift apart. Never raises.
+    download path can never drift apart. Accepts both plain Python dict/list
+    and Chaquopy Java Map/List proxies. Never raises.
     """
     try:
-        if not isinstance(meta, dict):
+        meta_dict = _coerce_meta_dict(meta)
+        if meta_dict is None:
             return None
-        name = meta.get("name")
+        name = meta_dict.get("name")
         if not isinstance(name, str) or not name.strip():
             return None
-        raw_artists = meta.get("artists")
-        if isinstance(raw_artists, str):
-            artists = [part.strip() for part in raw_artists.split(";") if part.strip()]
-        elif isinstance(raw_artists, list):
-            artists = [
-                part for part in raw_artists if isinstance(part, str) and part.strip()
-            ]
-        else:
-            return None
+        artists = _coerce_meta_artists(meta_dict.get("artists"))
         if not artists:
             return None
 
-        album = meta.get("album")
+        album = meta_dict.get("album")
         album_name = album if isinstance(album, str) else ""
         try:
-            duration = max(0, int(round(float(meta.get("duration_sec") or 0))))
+            duration = max(0, int(round(float(meta_dict.get("duration_sec") or 0))))
         except (TypeError, ValueError):
             duration = 0
-        image_url = meta.get("image_url")
+        image_url = meta_dict.get("image_url")
         cover_url = image_url if isinstance(image_url, str) and image_url else None
 
         from spotdl.types.song import Song
@@ -1990,7 +2082,7 @@ def _app_downloader_settings() -> Dict[str, Any]:
         "scan_for_songs": False,
         "audio_providers": list(_APP_AUDIO_PROVIDERS),
         "lyrics_providers": [],
-        "yt_dlp_args": "--format bestaudio/best",
+        "yt_dlp_args": _js_runtime_ytdlp_args("--format bestaudio/best"),
         "ffmpeg": "ffmpeg",
         "threads": 1,
         "filter_results": True,
@@ -2305,7 +2397,9 @@ class TrackDownloader:
             "scan_for_songs": False,
             "audio_providers": audio_providers or list(_APP_AUDIO_PROVIDERS),
             "lyrics_providers": lyrics_providers or [],
-            "yt_dlp_args": yt_dlp_args or "--format bestaudio/best",
+            "yt_dlp_args": _js_runtime_ytdlp_args(
+                yt_dlp_args or "--format bestaudio/best"
+            ),
             "ffmpeg": ffmpeg,
             "threads": 1,
             "filter_results": True,
@@ -2349,16 +2443,18 @@ class TrackDownloader:
         if _is_youtube_playlist_url(url):
             return self._search_youtube_playlist(url)
         if _is_youtube_video_url(url):
+            # Leave player_client to yt-dlp's defaults: hardcoding stale
+            # clients makes metadata extraction fail with
+            # "Requested format is not available".
+            video_opts: Dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+            }
+            video_opts.update(_js_runtime_ytdlp_options())
             return self._search_youtube_video(
                 url,
-                YoutubeDL(
-                    {
-                        "quiet": True,
-                        "no_warnings": True,
-                        "skip_download": True,
-                        "extractor_args": {"youtube": {"player_client": ["android", "web", "ios"]}},
-                    }
-                ),
+                YoutubeDL(video_opts),
             )
         return parse_query(
             query=[_normalize_spotify_url(url)],
@@ -2431,13 +2527,15 @@ class TrackDownloader:
         spotdl's ``parse_query``) cannot resolve the playlist.
         """
         yt_dlp_args = self._downloader.settings.get("yt_dlp_args") or ""
+        # Use yt-dlp's default YouTube clients; a pinned list goes stale when
+        # YouTube retires/changes clients.
         yt_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
             "extract_flat": True,
-            "extractor_args": {"youtube": {"player_client": ["android", "web", "ios"]}},
         }
+        yt_opts.update(_js_runtime_ytdlp_options())
         if yt_dlp_args:
             from spotdl.utils.formatter import args_to_ytdlp_options
             import shlex
@@ -2699,7 +2797,7 @@ class TrackDownloader:
                 "scan_for_songs": False,
                 "audio_providers": ["youtube"],
                 "lyrics_providers": [],
-                "yt_dlp_args": "",
+                "yt_dlp_args": _js_runtime_ytdlp_args(""),
                 "ffmpeg": self.ffmpeg,
                 "threads": 1,
                 "filter_results": True,

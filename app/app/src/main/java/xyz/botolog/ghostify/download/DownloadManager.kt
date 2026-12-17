@@ -50,6 +50,19 @@ class DownloadManager(
     private val runState = MutableStateFlow<Map<String, DownloadRunState>>(emptyMap())
     private val fractions = MutableStateFlow<Map<String, Map<String, Float>>>(emptyMap())
 
+    private val runFinishedListeners =
+        java.util.concurrent.CopyOnWriteArrayList<(String, RunOutcome) -> Unit>()
+
+    /**
+     * Registers a callback invoked on the run's dispatcher after a download run
+     * finishes (completed, canceled, or idle). Exceptions from listeners are
+     * logged and never fail the download run. Used by the composition root to
+     * push completed playlists to mStream.
+     */
+    fun addOnRunFinishedListener(listener: (String, RunOutcome) -> Unit) {
+        runFinishedListeners.addIfAbsent(listener)
+    }
+
     /**
      * Wire the executor that actually runs downloads. Called once at wiring time
      * (Hilt / application init). Falls back to an inline executor if none is set.
@@ -179,7 +192,7 @@ class DownloadManager(
         runState.update { it + (playlistId to DownloadRunState.RUNNING) }
         Timber.d("DownloadManager: state changed to RUNNING for $playlistId")
         fractions.update { it - playlistId }
-        return try {
+        val outcome = try {
             executeRunner(playlistId, token)
         } catch (t: Throwable) {
             Timber.e(t, "DownloadManager: runSynchronously FAILED")
@@ -187,6 +200,14 @@ class DownloadManager(
         } finally {
             cleanupAfterRun(playlistId)
         }
+        for (listener in runFinishedListeners) {
+            try {
+                listener(playlistId, outcome)
+            } catch (t: Throwable) {
+                Timber.w(t, "DownloadManager: run-finished listener FAILED")
+            }
+        }
+        return outcome
     }
 
     private fun startExecution(playlistId: String): Boolean {

@@ -7,6 +7,13 @@ import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.data.repo.SongRepository
 import xyz.botolog.ghostify.file.MusicStore
 import xyz.botolog.ghostify.file.resolveTreeUriToPath
+import xyz.botolog.ghostify.mstream.InMemoryMStreamCredentialStore
+import xyz.botolog.ghostify.mstream.MStreamCredentialStore
+import xyz.botolog.ghostify.mstream.MStreamErrorKind
+import xyz.botolog.ghostify.mstream.MStreamException
+import xyz.botolog.ghostify.mstream.MStreamRefreshBus
+import xyz.botolog.ghostify.mstream.MStreamSyncController
+import xyz.botolog.ghostify.mstream.MStreamUrl
 import xyz.botolog.ghostify.python.PythonDiagnosticsBridge
 import xyz.botolog.ghostify.ui.contract.SettingsContract
 import xyz.botolog.ghostify.ui.contract.SettingsContract.SettingsUiState
@@ -25,6 +32,8 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import xyz.botolog.ghostify.update.DownloadState
@@ -53,6 +62,8 @@ class SettingsViewModel(
     private val diagnostics: PythonDiagnosticsBridge = PythonDiagnosticsBridge(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val updateDownloads: UpdateDownloadManager = UpdateDownloadManager(),
+    private val mstreamCredentials: MStreamCredentialStore = InMemoryMStreamCredentialStore(),
+    private val mstreamSync: MStreamSyncController? = null,
 ) : ContractViewModel(), SettingsContract {
 
     private val _state = MutableStateFlow(SettingsUiState())
@@ -61,6 +72,9 @@ class SettingsViewModel(
     private val _openStoragePicker = MutableSharedFlow<Unit>()
     override val openStoragePicker: SharedFlow<Unit> = _openStoragePicker.asSharedFlow()
 
+    /** Serialises credential writes from the password field. */
+    private val mstreamCredentialWriteMutex = Mutex()
+
     init {
         Timber.i("SettingsViewModel: init")
         launch { observeSettings() }
@@ -68,6 +82,44 @@ class SettingsViewModel(
         launch { initStorageFromSettings() }
         launch { restoreUpdateDownload() }
         launch { observeUpdateDownloads() }
+        launch { observeMStreamSettings() }
+        launch {
+            val hasCredential = withContext(ioDispatcher) { mstreamCredentials.hasCredential() }
+            if (hasCredential) {
+                _state.update { it.copy(mstreamHasCredential = true) }
+            }
+        }
+    }
+
+    /**
+     * Keeps mStream form fields in sync with the settings store. Collected on a
+     * separate flow from [observeSettings] so existing settings observers and tests
+     * are not gated on these emissions.
+     */
+    private suspend fun observeMStreamSettings() {
+        try {
+            combine(
+                settings.observeMStreamUrl(),
+                settings.observeMStreamUsername(),
+                settings.observeMStreamEnabled(),
+                settings.observeMStreamLibrary(),
+            ) { url, username, enabled, library ->
+                MStreamFormSnapshot(url, username, enabled, library)
+            }
+                .catch { e -> Timber.e(e, "SettingsViewModel: mStream settings stream FAILED") }
+                .collect { snapshot ->
+                    _state.update { current ->
+                        current.copy(
+                            mstreamServerUrl = snapshot.url,
+                            mstreamUsername = snapshot.username,
+                            mstreamEnabled = snapshot.enabled,
+                            mstreamSelectedLibrary = snapshot.library,
+                        )
+                    }
+                }
+        } catch (e: Exception) {
+            Timber.e(e, "SettingsViewModel: observeMStreamSettings FAILED")
+        }
     }
 
     private fun updatesDir(): java.io.File {
@@ -495,6 +547,422 @@ class SettingsViewModel(
         _state.update { it.copy(showPythonLibraries = false) }
     }
 
+    // ── mStream server sync ───────────────────────────────────────────
+
+    override fun setMStreamUrl(value: String) {
+        launch { withContext(ioDispatcher) { settings.setMStreamUrl(value) } }
+    }
+
+    override fun setMStreamUsername(value: String) {
+        launch { withContext(ioDispatcher) { settings.setMStreamUsername(value) } }
+    }
+
+    override fun setMStreamCredential(value: String) {
+        launch {
+            val saved = try {
+                mstreamCredentialWriteMutex.withLock {
+                    withContext(ioDispatcher) { mstreamCredentials.writeCredential(value) }
+                }
+                true
+            } catch (e: Exception) {
+                Timber.e(e, "SettingsViewModel.setMStreamCredential: FAILED")
+                _state.update {
+                    it.copy(
+                        mstreamTestSuccess = false,
+                        mstreamTestMessage = "Could not save the password securely.",
+                    )
+                }
+                false
+            }
+            if (saved) {
+                val hasCredential = withContext(ioDispatcher) { mstreamCredentials.hasCredential() }
+                _state.update { it.copy(mstreamHasCredential = hasCredential) }
+            }
+        }
+    }
+
+    override fun setMStreamEnabled(enabled: Boolean) {
+        launch {
+            if (enabled) {
+                val current = _state.value
+                val hasCredential = withContext(ioDispatcher) { mstreamCredentials.hasCredential() }
+                if (current.mstreamServerUrl.isBlank() ||
+                    current.mstreamUsername.isBlank() ||
+                    !hasCredential
+                ) {
+                    _state.update {
+                        it.copy(
+                            mstreamEnabled = false,
+                            mstreamTestSuccess = false,
+                            mstreamTestMessage = "Enter the server URL, username, and password before enabling sync.",
+                        )
+                    }
+                    return@launch
+                }
+            }
+            withContext(ioDispatcher) { settings.setMStreamEnabled(enabled) }
+            MStreamRefreshBus.requestRefresh()
+        }
+    }
+
+    override fun setMStreamLibrary(name: String) {
+        launch {
+            withContext(ioDispatcher) { settings.setMStreamLibrary(name) }
+            _state.update { it.copy(mstreamSelectedLibrary = name) }
+        }
+    }
+
+    override fun authenticateMStream(baseUrl: String, username: String, credential: String) {
+        Timber.i("SettingsViewModel.authenticateMStream: START")
+        launch {
+            if (_state.value.mstreamTesting) return@launch
+            _state.update {
+                it.copy(
+                    mstreamTesting = true,
+                    mstreamTestMessage = null,
+                    mstreamTestSuccess = false,
+                )
+            }
+            val controller = mstreamSync
+            if (controller == null) {
+                _state.update {
+                    it.copy(
+                        mstreamTesting = false,
+                        mstreamTestMessage = "mStream is not available.",
+                    )
+                }
+                return@launch
+            }
+            try {
+                val normalized = MStreamUrl.normalizeBaseUrl(baseUrl)
+                val trimmedUsername = username.trim()
+                if (trimmedUsername.isBlank() || credential.isBlank()) {
+                    throw MStreamException(
+                        MStreamErrorKind.NOT_CONFIGURED,
+                        "Enter the mStream server URL, username, and password.",
+                    )
+                }
+                val session = withContext(ioDispatcher) {
+                    controller.testConnection(normalized, trimmedUsername, credential)
+                }
+                mstreamCredentialWriteMutex.withLock {
+                    withContext(ioDispatcher) { mstreamCredentials.writeCredential(credential) }
+                }
+                withContext(ioDispatcher) {
+                    settings.setMStreamUrl(normalized)
+                    settings.setMStreamUsername(trimmedUsername)
+                }
+                val selected = _state.value.mstreamSelectedLibrary
+                    .takeIf { it.isNotBlank() && it in session.vpaths }
+                    ?: session.vpaths.firstOrNull().orEmpty()
+                if (selected.isNotBlank()) {
+                    withContext(ioDispatcher) { settings.setMStreamLibrary(selected) }
+                }
+                val playlists = runCatching {
+                    withContext(ioDispatcher) { controller.listPlaylists() }
+                }.getOrNull()
+                val noun = if (session.vpaths.size == 1) "library" else "libraries"
+                val message = if (session.vpaths.isEmpty()) {
+                    "Authenticated with mStream."
+                } else {
+                    "Authenticated. Found ${session.vpaths.size} $noun."
+                }
+                _state.update {
+                    it.copy(
+                        mstreamTesting = false,
+                        mstreamHasCredential = true,
+                        mstreamServerUrl = normalized,
+                        mstreamUsername = trimmedUsername,
+                        mstreamLibraries = session.vpaths,
+                        mstreamSelectedLibrary = selected,
+                        mstreamTestSuccess = true,
+                        mstreamTestMessage = message,
+                        mstreamServerPlaylists = playlists ?: it.mstreamServerPlaylists,
+                        mstreamRestoreMessage = if (playlists == null) {
+                            "Authenticated, but could not load server playlists."
+                        } else {
+                            null
+                        },
+                    )
+                }
+                MStreamRefreshBus.requestRefresh()
+            } catch (e: MStreamException) {
+                Timber.w(e, "SettingsViewModel.authenticateMStream: FAILED")
+                _state.update {
+                    it.copy(
+                        mstreamTesting = false,
+                        mstreamTestSuccess = false,
+                        mstreamTestMessage = e.userMessage(),
+                    )
+                }
+            } catch (e: Exception) {
+                Timber.e(e, "SettingsViewModel.authenticateMStream: FAILED")
+                _state.update {
+                    it.copy(
+                        mstreamTesting = false,
+                        mstreamTestSuccess = false,
+                        mstreamTestMessage = e.message ?: "Authentication failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    override fun logoutMStream() {
+        Timber.i("SettingsViewModel.logoutMStream: START")
+        launch {
+            withContext(ioDispatcher) {
+                mstreamCredentials.clear()
+                settings.setMStreamEnabled(false)
+            }
+            _state.update {
+                it.copy(
+                    mstreamHasCredential = false,
+                    mstreamEnabled = false,
+                    mstreamLibraries = emptyList(),
+                    mstreamSelectedLibrary = "",
+                    mstreamTesting = false,
+                    mstreamTestSuccess = false,
+                    mstreamTestMessage = null,
+                    mstreamSyncing = false,
+                    mstreamSyncMessage = null,
+                    mstreamServerPlaylists = emptyList(),
+                    mstreamLoadingPlaylists = false,
+                    mstreamRestoringPlaylist = null,
+                    mstreamRestoreMessage = null,
+                )
+            }
+            MStreamRefreshBus.requestRefresh()
+        }
+    }
+
+    override fun testMStreamConnection() {
+        Timber.i("SettingsViewModel.testMStreamConnection: START")
+        launch {
+            if (_state.value.mstreamTesting) return@launch
+            _state.update {
+                it.copy(
+                    mstreamTesting = true,
+                    mstreamTestMessage = null,
+                    mstreamTestSuccess = false,
+                )
+            }
+            val current = _state.value
+            val controller = mstreamSync
+            if (controller == null) {
+                _state.update {
+                    it.copy(
+                        mstreamTesting = false,
+                        mstreamTestMessage = "mStream is not available.",
+                    )
+                }
+                return@launch
+            }
+            try {
+                val normalized = MStreamUrl.normalizeBaseUrl(current.mstreamServerUrl)
+                val credential = withContext(ioDispatcher) {
+                    mstreamCredentials.readCredential().orEmpty()
+                }
+                val session = withContext(ioDispatcher) {
+                    controller.testConnection(normalized, current.mstreamUsername, credential)
+                }
+                val vpaths = session.vpaths
+                val selected = current.mstreamSelectedLibrary
+                    .takeIf { it.isNotBlank() && it in vpaths }
+                    ?: vpaths.firstOrNull().orEmpty()
+                if (selected.isNotBlank() && selected != current.mstreamSelectedLibrary) {
+                    withContext(ioDispatcher) { settings.setMStreamLibrary(selected) }
+                }
+                val baseMessage = if (vpaths.isEmpty()) {
+                    "Connected to mStream."
+                } else {
+                    val noun = if (vpaths.size == 1) "library" else "libraries"
+                    "Connected. Found ${vpaths.size} $noun."
+                }
+                val message = if (session.uploadsAllowed) {
+                    baseMessage
+                } else {
+                    "$baseMessage Uploads are disabled for this account; enable \"Allow Upload\" in the mStream admin to sync local audio."
+                }
+                _state.update {
+                    it.copy(
+                        mstreamTesting = false,
+                        mstreamLibraries = vpaths,
+                        mstreamSelectedLibrary = selected,
+                        mstreamTestSuccess = session.uploadsAllowed,
+                        mstreamTestMessage = message,
+                    )
+                }
+            } catch (e: MStreamException) {
+                Timber.w(e, "SettingsViewModel.testMStreamConnection: FAILED")
+                _state.update {
+                    it.copy(
+                        mstreamTesting = false,
+                        mstreamTestSuccess = false,
+                        mstreamTestMessage = e.userMessage(),
+                    )
+                }
+            } catch (e: Exception) {
+                Timber.e(e, "SettingsViewModel.testMStreamConnection: FAILED")
+                _state.update {
+                    it.copy(
+                        mstreamTesting = false,
+                        mstreamTestSuccess = false,
+                        mstreamTestMessage = e.message ?: "Connection failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    override fun syncMStreamNow() {
+        Timber.i("SettingsViewModel.syncMStreamNow: START")
+        launch {
+            if (_state.value.mstreamSyncing) return@launch
+            _state.update { it.copy(mstreamSyncing = true, mstreamSyncMessage = null) }
+            val controller = mstreamSync
+            if (controller == null) {
+                _state.update {
+                    it.copy(
+                        mstreamSyncing = false,
+                        mstreamSyncMessage = "mStream is not available.",
+                    )
+                }
+                return@launch
+            }
+            try {
+                val result = withContext(ioDispatcher) { controller.syncAllPlaylists() }
+                val playlistNoun = if (result.playlistsSynced == 1) "playlist" else "playlists"
+                val trackNoun = if (result.tracksUploaded == 1) "track" else "tracks"
+                val summary = if (result.playlistsSynced == 0 &&
+                    result.tracksUploaded == 0 &&
+                    result.failures.isEmpty()
+                ) {
+                    "No local playlists to sync. Use Restore from server to bring playlists back."
+                } else {
+                    buildString {
+                        append("Synced ${result.playlistsSynced} $playlistNoun, uploaded ${result.tracksUploaded} $trackNoun.")
+                        if (result.failures.isNotEmpty()) {
+                            append(" Failed: ")
+                            append(result.failures.joinToString("; "))
+                        }
+                    }
+                }
+                _state.update {
+                    it.copy(mstreamSyncing = false, mstreamSyncMessage = summary)
+                }
+            } catch (e: MStreamException) {
+                _state.update {
+                    it.copy(mstreamSyncing = false, mstreamSyncMessage = e.userMessage())
+                }
+            } catch (e: Exception) {
+                Timber.e(e, "SettingsViewModel.syncMStreamNow: FAILED")
+                _state.update {
+                    it.copy(
+                        mstreamSyncing = false,
+                        mstreamSyncMessage = e.message ?: "mStream sync failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    override fun loadMStreamServerPlaylists() {
+        Timber.i("SettingsViewModel.loadMStreamServerPlaylists: START")
+        launch {
+            if (_state.value.mstreamLoadingPlaylists) return@launch
+            _state.update {
+                it.copy(mstreamLoadingPlaylists = true, mstreamRestoreMessage = null)
+            }
+            val controller = mstreamSync
+            if (controller == null) {
+                _state.update {
+                    it.copy(
+                        mstreamLoadingPlaylists = false,
+                        mstreamRestoreMessage = "mStream is not available.",
+                    )
+                }
+                return@launch
+            }
+            try {
+                val playlists = withContext(ioDispatcher) { controller.listPlaylists() }
+                _state.update {
+                    it.copy(mstreamLoadingPlaylists = false, mstreamServerPlaylists = playlists)
+                }
+            } catch (e: MStreamException) {
+                _state.update {
+                    it.copy(
+                        mstreamLoadingPlaylists = false,
+                        mstreamRestoreMessage = e.userMessage(),
+                    )
+                }
+            } catch (e: Exception) {
+                Timber.e(e, "SettingsViewModel.loadMStreamServerPlaylists: FAILED")
+                _state.update {
+                    it.copy(
+                        mstreamLoadingPlaylists = false,
+                        mstreamRestoreMessage = e.message ?: "Could not load server playlists.",
+                    )
+                }
+            }
+        }
+    }
+
+    override fun restoreMStreamPlaylist(name: String) {
+        Timber.i("SettingsViewModel.restoreMStreamPlaylist: START name=$name")
+        launch {
+            if (_state.value.mstreamRestoringPlaylist != null) return@launch
+            _state.update {
+                it.copy(mstreamRestoringPlaylist = name, mstreamRestoreMessage = null)
+            }
+            val controller = mstreamSync
+            if (controller == null) {
+                _state.update {
+                    it.copy(
+                        mstreamRestoringPlaylist = null,
+                        mstreamRestoreMessage = "mStream is not available.",
+                    )
+                }
+                return@launch
+            }
+            try {
+                val result = withContext(ioDispatcher) { controller.restorePlaylist(name) }
+                val playlistNoun = if (result.totalTracks == 1) "track" else "tracks"
+                val summary = buildString {
+                    if (result.alreadyInLibrary) append("Updated ") else append("Restored ")
+                    append("'${result.playlistName}' (${result.totalTracks} $playlistNoun")
+                    if (result.downloadedTracks > 0) append(", ${result.downloadedTracks} downloaded")
+                    if (result.failedTracks > 0) append(", ${result.failedTracks} failed")
+                    append(").")
+                }
+                _state.update {
+                    it.copy(mstreamRestoringPlaylist = null, mstreamRestoreMessage = summary)
+                }
+                runCatching {
+                    withContext(ioDispatcher) { controller.listPlaylists() }
+                }
+                    .onSuccess { playlists ->
+                        _state.update { it.copy(mstreamServerPlaylists = playlists) }
+                    }
+            } catch (e: MStreamException) {
+                _state.update {
+                    it.copy(
+                        mstreamRestoringPlaylist = null,
+                        mstreamRestoreMessage = e.userMessage(),
+                    )
+                }
+            } catch (e: Exception) {
+                Timber.e(e, "SettingsViewModel.restoreMStreamPlaylist: FAILED")
+                _state.update {
+                    it.copy(
+                        mstreamRestoringPlaylist = null,
+                        mstreamRestoreMessage = e.message ?: "Could not restore the playlist.",
+                    )
+                }
+            }
+        }
+    }
+
     /**
      * Reads the saved storage path from settings and updates MusicStore root.
      * If the saved value is a relative name (default), resolves it under app external storage.
@@ -552,23 +1020,17 @@ class SettingsViewModel(
             .catch { e -> Timber.e(e, "SettingsViewModel: settings stream FAILED") }
             .collect { uiState ->
                 _state.update { current ->
-                    uiState.copy(
-                        cacheStats = current.cacheStats,
-                        isClearingCache = current.isClearingCache,
-                        pendingMigrationPath = current.pendingMigrationPath,
-                        isMigrating = current.isMigrating,
-                        migrationResult = current.migrationResult,
-                        isCheckingUpdate = current.isCheckingUpdate,
-                        updateInfo = current.updateInfo,
-                        showUpdateDialog = current.showUpdateDialog,
-                        downloadState = current.downloadState,
-                        updateError = current.updateError,
-                        isLoadingPythonLibraries = current.isLoadingPythonLibraries,
-                        showPythonLibraries = current.showPythonLibraries,
-                        pythonLibraries = current.pythonLibraries,
-                        pythonLibrariesError = current.pythonLibrariesError,
-                        pythonVersion = current.pythonVersion,
-                        pythonImplementation = current.pythonImplementation,
+                    current.copy(
+                        bitrate = uiState.bitrate,
+                        storagePath = uiState.storagePath,
+                        concurrentDownloads = uiState.concurrentDownloads,
+                        autoDownloadOnAdd = uiState.autoDownloadOnAdd,
+                        landscapeControlsSide = uiState.landscapeControlsSide,
+                        showQueueCovers = uiState.showQueueCovers,
+                        loopPlaylists = uiState.loopPlaylists,
+                        fullPlayerLayout = uiState.fullPlayerLayout,
+                        includePreReleaseUpdates = uiState.includePreReleaseUpdates,
+                        appScale = uiState.appScale,
                     )
                 }
             }
@@ -632,6 +1094,13 @@ class SettingsViewModel(
             }
         }
     }
+
+    private data class MStreamFormSnapshot(
+        val url: String,
+        val username: String,
+        val enabled: Boolean,
+        val library: String,
+    )
 
     companion object {
         /**

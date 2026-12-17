@@ -99,6 +99,6 @@ class SongMetadataEditedSchemaMigrationTest {
 
     private companion object {
         /** The version `AppDatabase` declares, which the migration chain has to reach. */
-        const val DATABASE_VERSION = 10
+        const val DATABASE_VERSION = 11
     }
 }

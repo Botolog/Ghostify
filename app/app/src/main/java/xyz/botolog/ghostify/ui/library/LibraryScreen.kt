@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -51,12 +52,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -66,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import xyz.botolog.ghostify.data.model.PlaylistOrigin
+import xyz.botolog.ghostify.mstream.MStreamServerPlaylistInfo
 import xyz.botolog.ghostify.ui.contract.LibraryContract
 import xyz.botolog.ghostify.ui.contract.LibraryContract.LibraryUiState
 import xyz.botolog.ghostify.ui.model.PlaylistStatus
@@ -90,6 +94,8 @@ object LibraryTestTags {
     const val COUNT = "playlist_count"
     const val BADGE = "playlist_badge"
     const val SYNC_TIME = "playlist_sync_time"
+    const val SERVER_SECTION = "server_playlists_section"
+    const val SERVER_REFRESH = "server_playlists_refresh"
 
     /**
      * Returns the test tag for a specific playlist row.
@@ -97,6 +103,9 @@ object LibraryTestTags {
      * @param playlistId unique playlist identifier.
      */
     fun item(playlistId: String) = "playlist_item_$playlistId"
+
+    /** Returns the test tag for a specific server-only playlist row. */
+    fun serverItem(name: String) = "server_playlist_item_$name"
 }
 
 private val COVER_SIZE = 56.dp
@@ -128,6 +137,11 @@ fun LibraryScreen(
 ) {
     val state by contract.state.collectAsState()
     var showShutdownDialog by remember { mutableStateOf(false) }
+    var pendingServerRestore by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(contract) {
+        contract.restoreStarted.collect { playlistId -> onOpenPlaylist(playlistId) }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -160,6 +174,7 @@ fun LibraryScreen(
             state = state,
             contract = contract,
             onOpenPlaylist = onOpenPlaylist,
+            onServerPlaylistClick = { pendingServerRestore = it },
             now = now,
             padding = padding,
         )
@@ -167,6 +182,17 @@ fun LibraryScreen(
 
     if (state.isAddDialogOpen) {
         addDialog()
+    }
+
+    pendingServerRestore?.let { name ->
+        RestoreServerPlaylistDialog(
+            name = name,
+            onConfirm = {
+                pendingServerRestore = null
+                contract.restoreServerPlaylist(name)
+            },
+            onDismiss = { pendingServerRestore = null },
+        )
     }
 
     if (showShutdownDialog) {
@@ -230,20 +256,26 @@ private fun LibraryContent(
     state: LibraryUiState,
     contract: LibraryContract,
     onOpenPlaylist: (String) -> Unit,
+    onServerPlaylistClick: (String) -> Unit,
     now: () -> Long,
     padding: PaddingValues,
 ) {
+    val hasServerRows = state.serverPlaylistsEnabled ||
+        state.serverPlaylists.isNotEmpty() ||
+        state.serverPlaylistsLoading ||
+        state.serverPlaylistsError != null
     Box(modifier = Modifier.fillMaxSize().padding(padding)) {
         when {
-            state.loading && state.playlists.isEmpty() -> {
+            state.loading && state.playlists.isEmpty() && !hasServerRows -> {
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             }
-            state.playlists.isEmpty() -> EmptyLibrary()
+            state.playlists.isEmpty() && !hasServerRows -> EmptyLibrary()
             else -> UnloadingCoverCache {
                 PlaylistList(
                     state = state,
                     contract = contract,
                     onOpenPlaylist = onOpenPlaylist,
+                    onServerPlaylistClick = onServerPlaylistClick,
                     now = now,
                 )
             }
@@ -311,6 +343,7 @@ private fun PlaylistList(
     state: LibraryUiState,
     contract: LibraryContract,
     onOpenPlaylist: (String) -> Unit,
+    onServerPlaylistClick: (String) -> Unit,
     now: () -> Long,
 ) {
     val listState = rememberLazyListState()
@@ -332,7 +365,144 @@ private fun PlaylistList(
                 now = now,
             )
         }
+        if (state.serverPlaylistsEnabled || state.serverPlaylistsLoading ||
+            state.serverPlaylists.isNotEmpty() || state.serverPlaylistsError != null
+        ) {
+            item(key = "server_header", contentType = "server_header") {
+                ServerPlaylistHeader(
+                    loading = state.serverPlaylistsLoading,
+                    onRefresh = contract::refreshServerPlaylists,
+                )
+            }
+            items(
+                state.serverPlaylists,
+                key = { "server_${it.name}" },
+                contentType = { "server_playlist" },
+            ) { playlist ->
+                ServerPlaylistRow(
+                    playlist = playlist,
+                    restoring = state.restoringServerPlaylist == playlist.name,
+                    onClick = { onServerPlaylistClick(playlist.name) },
+                )
+            }
+            state.serverPlaylistsError?.let { message ->
+                item(key = "server_error", contentType = "server_error") {
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
     }
+}
+
+@Composable
+private fun ServerPlaylistHeader(
+    loading: Boolean,
+    onRefresh: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 8.dp, top = 16.dp, bottom = 4.dp)
+            .testTag(LibraryTestTags.SERVER_SECTION),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "On mStream",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        if (loading) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp))
+        }
+        IconButton(
+            onClick = onRefresh,
+            enabled = !loading,
+            modifier = Modifier.testTag(LibraryTestTags.SERVER_REFRESH),
+        ) {
+            Icon(
+                Icons.Filled.Refresh,
+                contentDescription = "Refresh server playlists",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ServerPlaylistRow(
+    playlist: MStreamServerPlaylistInfo,
+    restoring: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(LibraryTestTags.serverItem(playlist.name))
+            .alpha(0.55f)
+            .clickable(enabled = !restoring, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(COVER_SIZE)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "m",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = playlist.name,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "On mStream · tap to download",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (restoring) {
+            CircularProgressIndicator(modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun RestoreServerPlaylistDialog(
+    name: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Download playlist?") },
+        text = { Text("Restore \"$name\" from mStream and download its missing tracks?") },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("Download")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 /**
@@ -368,6 +538,7 @@ private fun PlaylistRow(
     val originBorderColor = when (playlist.origin) {
         PlaylistOrigin.SPOTIFY -> Color(0xFF1DB954)
         PlaylistOrigin.YOUTUBE -> Color(0xFFE53935)
+        PlaylistOrigin.MSTREAM -> Color(0xFF00897B)
     }
 
     Row(

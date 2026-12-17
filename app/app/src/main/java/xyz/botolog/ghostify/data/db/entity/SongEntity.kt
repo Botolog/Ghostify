@@ -128,4 +128,8 @@ data class SongEntity(
 
     @ColumnInfo(name = "added_at")
     val addedAt: Long = System.currentTimeMillis(),
+
+    /** Virtual path of this track on the linked mStream server, when known. */
+    @ColumnInfo(name = "mstream_filepath")
+    val mstreamFilepath: String? = null,
 )

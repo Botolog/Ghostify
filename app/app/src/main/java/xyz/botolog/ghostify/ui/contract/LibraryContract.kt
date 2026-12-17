@@ -1,6 +1,8 @@
 package xyz.botolog.ghostify.ui.contract
 
+import xyz.botolog.ghostify.mstream.MStreamServerPlaylistInfo
 import xyz.botolog.ghostify.ui.model.PlaylistUi
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -14,6 +16,9 @@ interface LibraryContract {
 
     /** Observable UI state for the Library screen. */
     val state: StateFlow<LibraryUiState>
+
+    /** Emits the local playlist id after a server playlist restore starts. */
+    val restoreStarted: SharedFlow<String>
 
     /** User pressed the FAB → open the Add-playlist dialog. */
     fun onAddClick()
@@ -39,6 +44,12 @@ interface LibraryContract {
     /** Kill the entire app process. */
     fun shutdownApp()
 
+    /** Reload the "On mStream" list from the server. */
+    fun refreshServerPlaylists()
+
+    /** Restore a server playlist and queue its missing tracks for download. */
+    fun restoreServerPlaylist(name: String)
+
     /**
      * Immutable UI state for the Library screen.
      *
@@ -50,5 +61,10 @@ interface LibraryContract {
         val playlists: List<PlaylistUi> = emptyList(),
         val loading: Boolean = true,
         val isAddDialogOpen: Boolean = false,
+        val serverPlaylists: List<MStreamServerPlaylistInfo> = emptyList(),
+        val serverPlaylistsEnabled: Boolean = false,
+        val serverPlaylistsLoading: Boolean = false,
+        val serverPlaylistsError: String? = null,
+        val restoringServerPlaylist: String? = null,
     )
 }

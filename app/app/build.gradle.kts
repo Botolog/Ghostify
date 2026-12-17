@@ -21,8 +21,8 @@ android {
         applicationId = "xyz.botolog.ghostify"
         minSdk = 26
         targetSdk = 35
-        versionCode = 95
-        versionName = "0.4.19"
+        versionCode = 96
+        versionName = "0.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
@@ -71,6 +71,10 @@ android {
             useLegacyPackaging = true
             keepDebugSymbols += listOf(
                 "libffmpeg.so",
+                // QuickJS runtime for yt-dlp YouTube JS challenges. libqjsbin.so
+                // is an executable renamed to lib*.so; never strip it.
+                "libqjsbin.so",
+                "libqjs.so",
                 "libandroidx.graphics.path.so",
                 "libchaquopy_java.so",
                 "libcrypto_chaquopy.so",

@@ -197,6 +197,24 @@ object Migrations {
         }
     }
 
+    /**
+     * The v10 → v11 DDL. Adds mStream server linkage:
+     *  - `playlists.mstream_playlist_name`: the linked server playlist name;
+     *  - `songs.mstream_filepath`: the track's virtual path on the server.
+     */
+    val MIGRATION_10_11_STATEMENTS: List<String> = listOf(
+        "ALTER TABLE playlists ADD COLUMN mstream_playlist_name TEXT",
+        "ALTER TABLE songs ADD COLUMN mstream_filepath TEXT",
+    )
+
+    /** v10 → v11 migration. */
+    val MIGRATION_10_11: Migration = object : Migration(10, 11) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            Timber.d("Migrations.MIGRATION_10_11.migrate")
+            MIGRATION_10_11_STATEMENTS.forEach { db.execSQL(it) }
+        }
+    }
+
     /** All migrations in order, passed to [Room.databaseBuilder]. */
     val ALL: Array<Migration> = arrayOf(
         MIGRATION_1_2,
@@ -208,5 +226,6 @@ object Migrations {
         MIGRATION_7_8,
         MIGRATION_8_9,
         MIGRATION_9_10,
+        MIGRATION_10_11,
     )
 }
