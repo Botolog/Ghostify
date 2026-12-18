@@ -315,6 +315,11 @@ class SettingsViewModel(
         launch { settings.setShowQueueCovers(enabled) }
     }
 
+    override fun setHideFailedSongs(enabled: Boolean) {
+        Timber.i("SettingsViewModel.setHideFailedSongs: START")
+        launch { settings.setHideFailedSongs(enabled) }
+    }
+
     override fun setLoopPlaylists(enabled: Boolean) {
         launch { settings.setLoopPlaylists(enabled) }
     }
@@ -1005,6 +1010,9 @@ class SettingsViewModel(
             .combine(settings.observeShowQueueCovers()) { uiState, showQueueCovers ->
                 uiState.copy(showQueueCovers = showQueueCovers)
             }
+            .combine(settings.observeHideFailedSongs()) { uiState, hideFailedSongs ->
+                uiState.copy(hideFailedSongs = hideFailedSongs)
+            }
             .combine(settings.observeLoopPlaylists()) { uiState, loopPlaylists ->
                 uiState.copy(loopPlaylists = loopPlaylists)
             }
@@ -1027,6 +1035,7 @@ class SettingsViewModel(
                         autoDownloadOnAdd = uiState.autoDownloadOnAdd,
                         landscapeControlsSide = uiState.landscapeControlsSide,
                         showQueueCovers = uiState.showQueueCovers,
+                        hideFailedSongs = uiState.hideFailedSongs,
                         loopPlaylists = uiState.loopPlaylists,
                         fullPlayerLayout = uiState.fullPlayerLayout,
                         includePreReleaseUpdates = uiState.includePreReleaseUpdates,

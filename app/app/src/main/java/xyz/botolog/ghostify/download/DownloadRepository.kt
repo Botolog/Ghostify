@@ -1,6 +1,7 @@
 package xyz.botolog.ghostify.download
 
 import kotlinx.coroutines.flow.Flow
+import xyz.botolog.ghostify.data.model.isUnavailableTrackMetadata
 
 /**
  * The subset of the Room `songs` row that the download manager works with.
@@ -37,6 +38,9 @@ data class SongRecord(
     val bitrate: Int? = null,
     val mstreamFilepath: String? = null,
 ) {
+    /** True when this is an unavailable-video placeholder that must be hidden. */
+    val isUnavailablePlaceholder: Boolean
+        get() = isUnavailableTrackMetadata(title, artists, durationMs)
     /**
      * True when this track originated from a YouTube playlist.
      * YouTube-origin rows have both [spotifyId] and [ytId] set to the same

@@ -6,8 +6,10 @@ import xyz.botolog.ghostify.data.db.dao.SongDao
 import xyz.botolog.ghostify.data.db.entity.PlaylistEntity
 import xyz.botolog.ghostify.data.db.entity.SongEntity
 import xyz.botolog.ghostify.data.db.entity.SongPositionUpdate
+import xyz.botolog.ghostify.data.db.entity.isUnavailablePlaceholder
 import xyz.botolog.ghostify.data.model.PlaylistOrigin
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import timber.log.Timber
 
 /**
@@ -62,6 +64,7 @@ class PlaylistRepository(
     fun observeSongs(playlistId: String): Flow<List<SongEntity>> {
         Timber.i("PlaylistRepository.observeSongs: START")
         val result = songDao.observeSongsForPlaylist(playlistId)
+            .map { songs -> songs.filterNot { it.isUnavailablePlaceholder() } }
         Timber.i("PlaylistRepository.observeSongs: returning $result")
         return result
     }
@@ -118,6 +121,7 @@ class PlaylistRepository(
     suspend fun getSongs(playlistId: String): List<SongEntity> {
         Timber.i("PlaylistRepository.getSongs: START")
         val result = songDao.getSongsForPlaylist(playlistId)
+            .filterNot { it.isUnavailablePlaceholder() }
         Timber.i("PlaylistRepository.getSongs: returning $result")
         return result
     }
@@ -149,7 +153,9 @@ class PlaylistRepository(
         Timber.i("PlaylistRepository.savePlaylistWithSongs: START")
         transactions.withinTransaction {
             removeExistingPlaylist(playlist)
-            val deduped = songs.distinctBy { it.spotifyId }
+            val deduped = songs
+                .filterNot { it.isUnavailablePlaceholder() }
+                .distinctBy { it.spotifyId }
             playlistDao.insert(playlist.copy(trackCount = deduped.size))
             songDao.insertAll(deduped)
         }
@@ -191,7 +197,9 @@ class PlaylistRepository(
         Timber.i("PlaylistRepository.refreshTrackCount: START")
         transactions.withinTransaction {
             val playlist = playlistDao.getById(playlistId) ?: return@withinTransaction
-            playlistDao.update(playlist.copy(trackCount = songDao.countForPlaylist(playlistId)))
+            val visibleCount = songDao.getSongsForPlaylist(playlistId)
+                .count { !it.isUnavailablePlaceholder() }
+            playlistDao.update(playlist.copy(trackCount = visibleCount))
         }
     }
 

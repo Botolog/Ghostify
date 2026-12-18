@@ -34,7 +34,9 @@ class RoomDownloadRepository(
      */
     override suspend fun songsFor(playlistId: String): List<SongRecord> {
         Timber.i("RoomDownloadRepository.songsFor: START")
-        val result = songDao.getDownloadRowsForPlaylist(playlistId).map { it.toRecord() }
+        val result = songDao.getDownloadRowsForPlaylist(playlistId)
+            .map { it.toRecord() }
+            .filterNot { it.isUnavailablePlaceholder }
         Timber.i("RoomDownloadRepository.songsFor: returning ${result.size} songs")
         return result
     }
@@ -49,7 +51,9 @@ class RoomDownloadRepository(
      */
     override fun observeSongs(playlistId: String): Flow<List<SongRecord>> {
         Timber.i("RoomDownloadRepository.observeSongs: START")
-        val flow = songDao.observeDownloadRowsForPlaylist(playlistId).map { list -> list.map { it.toRecord() } }
+        val flow = songDao.observeDownloadRowsForPlaylist(playlistId).map { list ->
+            list.map { it.toRecord() }.filterNot { it.isUnavailablePlaceholder }
+        }
         Timber.i("RoomDownloadRepository.observeSongs: returning flow")
         return flow
     }
@@ -61,7 +65,7 @@ class RoomDownloadRepository(
      */
     override suspend fun getSong(songId: String): SongRecord? {
         Timber.i("RoomDownloadRepository.getSong: START")
-        val result = songDao.getById(songId)?.toRecord()
+        val result = songDao.getById(songId)?.toRecord()?.takeUnless { it.isUnavailablePlaceholder }
         Timber.i("RoomDownloadRepository.getSong: returning $result")
         return result
     }

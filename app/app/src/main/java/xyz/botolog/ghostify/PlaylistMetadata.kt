@@ -1,6 +1,7 @@
 package xyz.botolog.ghostify.python
 
 import xyz.botolog.ghostify.data.model.PlaylistOrigin
+import xyz.botolog.ghostify.data.model.isUnavailableTrackMetadata
 
 /**
  * Full metadata for a playlist (Spotify or YouTube), as returned by the
@@ -38,13 +39,21 @@ data class PlaylistMetadata(
          */
         fun fromMap(map: Map<String, Any?>): PlaylistMetadata {
             val rawTracks = map[KEY_TRACKS] as? List<*> ?: emptyList<Any?>()
-            val tracks = parseTracks(rawTracks)
+            val parsedTracks = parseTracks(rawTracks)
+            val tracks = parsedTracks.filterNot { it.isUnavailablePlaceholder() }
+            val hiddenCount = parsedTracks.size - tracks.size
+            val reportedCount = (map[KEY_TRACK_COUNT] as? Number)?.toInt()
+            val trackCount = when {
+                reportedCount == null -> tracks.size
+                hiddenCount > 0 -> (reportedCount - hiddenCount).coerceAtLeast(tracks.size)
+                else -> reportedCount
+            }
             return PlaylistMetadata(
                 name = map[KEY_NAME] as? String ?: "",
                 owner = map[KEY_OWNER] as? String ?: "",
                 coverUrl = map[KEY_COVER_URL] as? String,
                 description = map[KEY_DESCRIPTION] as? String,
-                trackCount = (map[KEY_TRACK_COUNT] as? Number)?.toInt() ?: tracks.size,
+                trackCount = trackCount,
                 tracks = tracks,
                 origin = PlaylistOrigin.fromWire(map[KEY_ORIGIN] as? String),
             )
@@ -122,3 +131,7 @@ data class PlaylistTrack(
         }
     }
 }
+
+/** True when this remote track is an unavailable-video placeholder to hide. */
+fun PlaylistTrack.isUnavailablePlaceholder(): Boolean =
+    isUnavailableTrackMetadata(title, artists, durationMs)

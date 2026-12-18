@@ -3,6 +3,7 @@ package xyz.botolog.ghostify.sync
 import xyz.botolog.ghostify.data.db.entity.SongEntity
 import xyz.botolog.ghostify.data.model.SongStatus
 import xyz.botolog.ghostify.python.PlaylistTrack
+import xyz.botolog.ghostify.python.isUnavailablePlaceholder
 import timber.log.Timber
 
 /**
@@ -52,6 +53,7 @@ object SyncDiff {
             "SyncDiff.compute: START playlistId=$playlistId " +
                 "remoteCount=${remoteTracks.size} storedCount=${stored.size}",
         )
+        val visibleRemoteTracks = remoteTracks.filterNot { it.isUnavailablePlaceholder() }
         val storedById = stored.associate { it.spotifyId to it }
         val inserts = ArrayList<SongEntity>()
         val updates = ArrayList<SongEntity>()
@@ -59,7 +61,7 @@ object SyncDiff {
 
         classifyRemoteTracks(
             playlistId = playlistId,
-            remoteTracks = remoteTracks,
+            remoteTracks = visibleRemoteTracks,
             storedById = storedById,
             files = files,
             now = now,
@@ -69,7 +71,7 @@ object SyncDiff {
             enqueueIds = enqueueIds,
         )
 
-        val remoteIds = remoteTracks.mapTo(HashSet()) { it.spotifyId }
+        val remoteIds = visibleRemoteTracks.mapTo(HashSet()) { it.spotifyId }
         val deleteSpotifyIds = ArrayList<String>()
         val deleteFilePaths = ArrayList<String>()
         collectRemovals(stored, remoteIds, deleteSpotifyIds, deleteFilePaths)
@@ -80,7 +82,7 @@ object SyncDiff {
             deleteSpotifyIds = deleteSpotifyIds,
             deleteFilePaths = deleteFilePaths,
             enqueueIds = enqueueIds,
-            finalTrackCount = remoteTracks.size,
+            finalTrackCount = visibleRemoteTracks.size,
         )
         Timber.i(
             "SyncDiff.compute: returning plan(" +

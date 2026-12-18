@@ -11,6 +11,7 @@ import xyz.botolog.ghostify.download.DownloadManager
 import xyz.botolog.ghostify.python.PlaylistFetchResult
 import xyz.botolog.ghostify.python.PlaylistMetadata
 import xyz.botolog.ghostify.python.PlaylistMetadataBridge
+import xyz.botolog.ghostify.python.isUnavailablePlaceholder
 import xyz.botolog.ghostify.ui.contract.AddPlaylistContract
 import xyz.botolog.ghostify.ui.contract.AddPlaylistContract.AddPlaylistUiState
 import xyz.botolog.ghostify.ui.util.PlaylistUrlResult
@@ -221,7 +222,7 @@ class AddPlaylistViewModel(
         name = metadata.name,
         owner = metadata.owner,
         coverUrl = metadata.coverUrl,
-        trackCount = metadata.trackCount,
+        trackCount = metadata.tracks.count { !it.isUnavailablePlaceholder() },
         status = PlaylistStatus.NEW,
         createdAt = System.currentTimeMillis(),
         lastSyncedAt = System.currentTimeMillis(),
@@ -237,7 +238,7 @@ class AddPlaylistViewModel(
     private fun buildSongEntities(
         playlistEntityId: String,
         metadata: PlaylistMetadata,
-    ): List<SongEntity> = metadata.tracks.map { track ->
+    ): List<SongEntity> = metadata.tracks.filterNot { it.isUnavailablePlaceholder() }.map { track ->
         SongEntity(
             id = newId(),
             playlistId = playlistEntityId,

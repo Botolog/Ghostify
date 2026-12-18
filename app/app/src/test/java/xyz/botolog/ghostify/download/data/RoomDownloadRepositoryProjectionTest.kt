@@ -64,6 +64,33 @@ class RoomDownloadRepositoryProjectionTest {
     }
 
     @Test
+    fun `unavailable placeholder rows are hidden from download queries`() = runTest {
+        coEvery { songDao.getDownloadRowsForPlaylist(PLAYLIST) } returns listOf(
+            row(
+                id = "gone",
+                title = "Untitled",
+                artists = "Unknown Artist",
+                durationMs = 0,
+                status = SongStatus.PENDING,
+            ),
+        )
+        every { songDao.observeDownloadRowsForPlaylist(PLAYLIST) } returns flowOf(
+            listOf(
+                row(
+                    id = "gone",
+                    title = "Untitled",
+                    artists = "Unknown Artist",
+                    durationMs = 0,
+                    status = SongStatus.PENDING,
+                ),
+            ),
+        )
+
+        assertEquals(emptyList<Any>(), repository.songsFor(PLAYLIST))
+        assertEquals(emptyList<Any>(), repository.observeSongs(PLAYLIST).first())
+    }
+
+    @Test
     fun `projection type carries no lyrics column`() {
         assertFalse(
             "the projection must not select lyrics",
@@ -109,20 +136,26 @@ class RoomDownloadRepositoryProjectionTest {
         position = 7,
     )
 
-    private fun row() = SongDownloadRow(
-        id = "s1",
+    private fun row(
+        id: String = "s1",
+        title: String = "Title",
+        artists: String = "Artist",
+        durationMs: Int = 12345,
+        status: SongStatus = SongStatus.DOWNLOADED,
+    ) = SongDownloadRow(
+        id = id,
         playlistId = PLAYLIST,
         spotifyId = "sp1",
-        title = "Title",
-        artists = "Artist",
+        title = title,
+        artists = artists,
         album = "Album",
-        durationMs = 12345,
+        durationMs = durationMs,
         coverUrl = "https://cover",
         coverArtLocalPath = "/covers/c.jpg",
         ytId = "yt1",
         filePath = "/music/f.mp3",
         error = null,
-        status = SongStatus.DOWNLOADED,
+        status = status,
         position = 7,
     )
 

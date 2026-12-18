@@ -176,6 +176,52 @@ class TestYoutubeExtractorOptions:
         assert "extractor_args" not in captured
         assert result["tracks"][0]["spotify_id"] == "abc123"
 
+    def test_fetch_youtube_skips_unavailable_placeholders(self):
+        class _FakeYoutubeDL:
+            def __init__(self, opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                return {
+                    "title": "Playlist",
+                    "uploader": "Owner",
+                    "entries": [
+                        {
+                            "id": "good",
+                            "title": "Available Track",
+                            "uploader": "Artist",
+                            "duration": 180,
+                        },
+                        {"id": "missing", "title": None, "uploader": None, "duration": 0},
+                        {
+                            "id": "deleted",
+                            "title": "[Deleted video]",
+                            "uploader": None,
+                            "duration": None,
+                        },
+                        {
+                            "id": "private",
+                            "title": "Private video",
+                            "uploader": "Unknown Artist",
+                            "duration": 0,
+                        },
+                    ],
+                }
+
+        with patch("yt_dlp.YoutubeDL", _FakeYoutubeDL):
+            result = ghostify_dl._fetch_youtube_impl(
+                "https://www.youtube.com/playlist?list=PLtest"
+            )
+
+        assert [t["spotify_id"] for t in result["tracks"]] == ["good"]
+        assert result["track_count"] == 1
+
     def test_fetch_youtube_passes_configured_js_runtime(self):
         captured = {}
 

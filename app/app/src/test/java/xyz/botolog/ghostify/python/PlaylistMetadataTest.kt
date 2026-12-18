@@ -133,6 +133,31 @@ class PlaylistMetadataTest {
     }
 
     @Test
+    fun fromMapDropsUnavailableVideoPlaceholdersAndAdjustsCount() {
+        val placeholder = mapOf<String, Any?>(
+            "spotify_id" to "gone",
+            "title" to "Untitled",
+            "artists" to "Unknown Artist",
+            "duration_ms" to 0,
+        )
+        val good = mapOf<String, Any?>(
+            "spotify_id" to "s1",
+            "title" to "Real Track",
+            "artists" to "Artist",
+            "duration_ms" to 180000,
+        )
+        val map = mapOf(
+            "name" to "P",
+            "track_count" to 2,
+            "tracks" to listOf(good, placeholder),
+        )
+        val metadata = PlaylistMetadata.fromMap(map)
+
+        assertEquals(listOf("s1"), metadata.tracks.map { it.spotifyId })
+        assertEquals(1, metadata.trackCount)
+    }
+
+    @Test
     fun fromMapNullTracksList() {
         val map = mapOf(
             "name" to "P",

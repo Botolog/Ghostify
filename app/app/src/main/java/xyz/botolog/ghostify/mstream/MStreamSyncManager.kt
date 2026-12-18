@@ -13,6 +13,7 @@ import xyz.botolog.ghostify.data.db.dao.PlaylistDao
 import xyz.botolog.ghostify.data.db.dao.SongDao
 import xyz.botolog.ghostify.data.db.entity.PlaylistEntity
 import xyz.botolog.ghostify.data.db.entity.SongEntity
+import xyz.botolog.ghostify.data.db.entity.isUnavailablePlaceholder
 import xyz.botolog.ghostify.data.model.PlaylistOrigin
 import xyz.botolog.ghostify.data.model.PlaylistStatus
 import xyz.botolog.ghostify.data.model.SongStatus
@@ -290,6 +291,7 @@ class MStreamSyncManager(
             songs = restoredSongs
         } else {
             val existingSongs = songDao.getSongsForPlaylist(existing.id)
+            val visibleExistingCount = existingSongs.count { !it.isUnavailablePlaceholder() }
             val knownPaths = existingSongs.mapNotNull { it.mstreamFilepath }.toSet()
             val newSongs = buildRestoredSongs(
                 playlistId = existing.id,
@@ -303,7 +305,7 @@ class MStreamSyncManager(
                     val restoredSource = sidecarPlaylist?.sourceId?.takeIf { it.isNotBlank() }
                     playlistDao.update(
                         existing.copy(
-                            trackCount = existingSongs.size + newSongs.size,
+                            trackCount = visibleExistingCount + newSongs.size,
                             owner = existing.owner ?: sidecarPlaylist?.owner,
                             coverUrl = existing.coverUrl ?: sidecarPlaylist?.coverUrl,
                             origin = if (existing.origin == PlaylistOrigin.MSTREAM && restoredSource != null) {
@@ -400,6 +402,7 @@ class MStreamSyncManager(
         val virtualDirectory = "/" + library + "/Ghostify/" + playlistFolder
         val desiredPrefix = library + "/Ghostify/" + playlistFolder + "/"
         val songs = songDao.getSongsForPlaylist(playlistId)
+            .filterNot { it.isUnavailablePlaceholder() }
         val serverPaths = ArrayList<String>(songs.size)
         val resolvedPaths = LinkedHashMap<String, String>()
         val changedDbPaths = ArrayList<Pair<String, String>>()
@@ -711,7 +714,7 @@ class MStreamSyncManager(
                 addedAt = meta?.addedAt ?: System.currentTimeMillis(),
                 mstreamFilepath = entry.filepath,
             )
-        }
+        }.filterNot { it.isUnavailablePlaceholder() }
     }
     private companion object {
         const val MAX_PLAYLIST_FOLDER_LENGTH = 80

@@ -2,6 +2,9 @@ package xyz.botolog.ghostify.ui.viewmodel
 
 import xyz.botolog.ghostify.data.db.dao.PlaylistDao
 import xyz.botolog.ghostify.data.db.dao.SongDao
+import xyz.botolog.ghostify.data.db.entity.isUnavailablePlaceholder
+import xyz.botolog.ghostify.data.model.SongStatus as CanonicalSongStatus
+import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.ui.contract.SearchContract
 import xyz.botolog.ghostify.ui.contract.SearchContract.SearchUiState
 import kotlinx.coroutines.Job
@@ -24,6 +27,7 @@ import timber.log.Timber
 class SearchViewModel(
     private val playlistDao: PlaylistDao,
     private val songDao: SongDao,
+    private val settings: SettingsRepository? = null,
 ) : ContractViewModel(), SearchContract {
 
     private val _state = MutableStateFlow(SearchUiState())
@@ -62,7 +66,10 @@ class SearchViewModel(
                 )
             }
 
+            val hideFailedSongs = settings?.getHideFailedSongs() ?: false
             val songs = songDao.searchByTitleOrArtist(query)
+                .filterNot { it.isUnavailablePlaceholder() }
+                .filterNot { hideFailedSongs && it.status == CanonicalSongStatus.FAILED }
             val songResults = songs.mapNotNull { song ->
                 val playlist = playlistDao.getById(song.playlistId) ?: return@mapNotNull null
                 SearchContract.SongSearchResult(

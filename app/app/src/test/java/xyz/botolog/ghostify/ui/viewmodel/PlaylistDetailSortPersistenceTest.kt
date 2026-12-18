@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -20,7 +21,9 @@ import org.junit.Before
 import org.junit.Test
 import xyz.botolog.ghostify.data.db.entity.PlaylistEntity
 import xyz.botolog.ghostify.data.db.entity.SongEntity
+import xyz.botolog.ghostify.data.model.SongStatus as CanonicalSongStatus
 import xyz.botolog.ghostify.data.repo.PlaylistRepository
+import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.data.repo.SongRepository
 import xyz.botolog.ghostify.download.DownloadManager
 import xyz.botolog.ghostify.download.DownloadProgressCalculator
@@ -50,6 +53,7 @@ class PlaylistDetailSortPersistenceTest {
     private lateinit var viewModel: PlaylistDetailViewModel
 
     private val songs = MutableStateFlow(defaultSongs())
+    private val hideFailedSongs = MutableStateFlow(false)
     private val appliedOrders = mutableListOf<List<String>>()
     private val manualReorders = mutableListOf<Pair<String, Int>>()
     private var applySongOrderResult = true
@@ -59,6 +63,7 @@ class PlaylistDetailSortPersistenceTest {
         appliedOrders.clear()
         manualReorders.clear()
         applySongOrderResult = true
+        hideFailedSongs.value = false
         repo = mockk(relaxed = true)
         every { repo.observePlaylist(PLAYLIST_ID) } returns flowOf(playlist())
         every { repo.observeSongs(PLAYLIST_ID) } returns emptyFlow()
@@ -82,7 +87,11 @@ class PlaylistDetailSortPersistenceTest {
         syncer = mockk(relaxed = true)
         coEvery { syncer.syncPlaylist(PLAYLIST_ID) } returns syncResult()
         player = mockk(relaxed = true)
+        settings = mockk()
+        every { settings.observeHideFailedSongs() } returns hideFailedSongs
     }
+
+    private lateinit var settings: SettingsRepository
 
     @After
     fun tearDown() {
@@ -101,6 +110,62 @@ class PlaylistDetailSortPersistenceTest {
 
         assertEquals(listOf(listOf("a", "b", "c")), appliedOrders)
         assertEquals(listOf("a" to 0, "b" to 1, "c" to 2), storedPositions())
+    }
+
+    @Test
+    fun unavailablePlaceholderTracksAreHiddenFromTheDetailListAndCounts() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        every { repo.observeSongs(PLAYLIST_ID) } returns flowOf(
+            listOf(
+                song("good", title = "Good Track", artist = "Artist", position = 0).copy(
+                    durationMs = 180_000,
+                ),
+                SongEntity(
+                    id = "gone",
+                    playlistId = PLAYLIST_ID,
+                    spotifyId = "gone",
+                    title = "Untitled",
+                    artists = "Unknown Artist",
+                    durationMs = 0,
+                    position = 1,
+                ),
+            ),
+        )
+        viewModel = createViewModel()
+        viewModel.state.first { !it.loading }
+        advanceUntilIdle()
+
+        val state = viewModel.state.value
+        assertEquals(listOf("good"), state.tracks.map { it.id })
+        assertEquals(1, state.trackCount)
+        assertEquals(180_000L, state.totalDurationMs)
+    }
+
+    @Test
+    fun hideFailedSongsPreferenceVisuallyHidesAndRestoresFailedRows() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        every { repo.observeSongs(PLAYLIST_ID) } returns flowOf(
+            listOf(
+                song("good", title = "Good", position = 0),
+                song("failed", title = "Broken", position = 1).copy(
+                    status = CanonicalSongStatus.FAILED,
+                    error = "network error",
+                ),
+            ),
+        )
+        viewModel = createViewModel()
+        viewModel.state.first { !it.loading && it.tracks.size == 2 }
+        advanceUntilIdle()
+
+        hideFailedSongs.value = true
+        val hidden = viewModel.state.first { it.tracks.size == 1 }
+        assertEquals(listOf("good"), hidden.tracks.map { it.id })
+        assertEquals(1, hidden.trackCount)
+
+        hideFailedSongs.value = false
+        val restored = viewModel.state.first { it.tracks.size == 2 }
+        assertEquals(setOf("good", "failed"), restored.tracks.map { it.id }.toSet())
+        assertEquals(2, restored.trackCount)
     }
 
     @Test
@@ -247,6 +312,7 @@ class PlaylistDetailSortPersistenceTest {
         syncer = syncer,
         player = player,
         deletion = mockk(relaxed = true),
+        settings = settings,
     )
 
     private fun playlist() = PlaylistEntity(

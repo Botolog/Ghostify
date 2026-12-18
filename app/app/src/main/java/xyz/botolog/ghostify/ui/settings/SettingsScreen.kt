@@ -89,6 +89,7 @@ object SettingsTestTags {
     const val CONCURRENCY_MINUS = "setting_concurrency_minus"
     const val AUTO_DOWNLOAD = "setting_auto_download"
     const val SHOW_QUEUE_COVERS = "setting_show_queue_covers"
+    const val HIDE_FAILED_SONGS = "setting_hide_failed_songs"
     const val LOOP_PLAYLISTS = "setting_loop_playlists"
     const val FULL_PLAYER_LAYOUT = "setting_full_player_layout"
     const val APP_SCALE = "setting_app_scale"
@@ -356,6 +357,9 @@ private fun SettingsContent(
         FullPlayerLayoutSetting(state = state, contract = contract)
         Spacer(modifier = Modifier.height(SECTION_SPACING))
 
+        HideFailedSongsSetting(state = state, contract = contract)
+        Spacer(modifier = Modifier.height(SECTION_SPACING))
+
         AppScaleSetting(state = state, contract = contract)
         Spacer(modifier = Modifier.height(SECTION_SPACING_LARGE))
 
@@ -569,6 +573,31 @@ private fun ShowQueueCoversSetting(state: SettingsUiState, contract: SettingsCon
             checked = state.showQueueCovers,
             onCheckedChange = contract::setShowQueueCovers,
             modifier = Modifier.testTag(SettingsTestTags.SHOW_QUEUE_COVERS),
+        )
+    }
+}
+
+/**
+ * Visual-only toggle for hiding failed/errored tracks from playlist song lists.
+ */
+@Composable
+private fun HideFailedSongsSetting(state: SettingsUiState, contract: SettingsContract) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Hide errored songs", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                "Hide failed downloads from playlist song lists. They stay saved and can still be retried.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = state.hideFailedSongs,
+            onCheckedChange = contract::setHideFailedSongs,
+            modifier = Modifier.testTag(SettingsTestTags.HIDE_FAILED_SONGS),
         )
     }
 }

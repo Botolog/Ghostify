@@ -95,6 +95,7 @@ class GhostifyViewModels(
     private val searchVm = SearchViewModel(
         playlistDao = repo.playlistDao,
         songDao = songRepo.songDao,
+        settings = settings,
     )
 
     /** Cache of detail VMs keyed by playlist id. */
@@ -160,6 +161,7 @@ class GhostifyViewModels(
                 player = player,
                 deletion = deletePlaylist,
                 mstreamSync = mstreamSync,
+                settings = settings,
             )
         }
     }

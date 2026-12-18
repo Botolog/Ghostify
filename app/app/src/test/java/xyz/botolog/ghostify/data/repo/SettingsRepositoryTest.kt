@@ -217,6 +217,45 @@ class SettingsRepositoryTest {
         coVerify(exactly = 1) { settingDao.upsert(setting) }
     }
 
+    @Test
+    fun defaultHideFailedSongsIsFalse() {
+        assertFalse(SettingsRepository.DEFAULT_HIDE_FAILED_SONGS)
+    }
+
+    @Test
+    fun observeHideFailedSongs_defaultsToFalseWhenMissing() = runTest {
+        every {
+            settingDao.observeValue(SettingsRepository.KEY_HIDE_FAILED_SONGS)
+        } returns flowOf(null)
+
+        assertFalse(repository.observeHideFailedSongs().first())
+    }
+
+    @Test
+    fun observeHideFailedSongs_readsStoredTrue() = runTest {
+        every {
+            settingDao.observeValue(SettingsRepository.KEY_HIDE_FAILED_SONGS)
+        } returns flowOf("true")
+
+        assertTrue(repository.observeHideFailedSongs().first())
+    }
+
+    @Test
+    fun getHideFailedSongs_returnsStoredValue() = runTest {
+        coEvery { settingDao.getValue(SettingsRepository.KEY_HIDE_FAILED_SONGS) } returns "true"
+        assertTrue(repository.getHideFailedSongs())
+    }
+
+    @Test
+    fun setHideFailedSongs_persistsBooleanValue() = runTest {
+        val setting = SettingEntity(SettingsRepository.KEY_HIDE_FAILED_SONGS, "true")
+        coEvery { settingDao.upsert(setting) } returns Unit
+
+        repository.setHideFailedSongs(true)
+
+        coVerify(exactly = 1) { settingDao.upsert(setting) }
+    }
+
     // ── concurrent_downloads clamp ────────────────────────────────────
 
     @Test

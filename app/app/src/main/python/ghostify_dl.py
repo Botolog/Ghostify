@@ -687,6 +687,8 @@ def _fetch_youtube_impl(url: str) -> Dict[str, Any]:
     for position, entry in enumerate(info["entries"]):
         if not entry:
             continue
+        if _is_unavailable_youtube_entry(entry):
+            continue
         video_id = entry.get("id") or ""
         if not video_id:
             continue
@@ -835,6 +837,45 @@ def _clean(value: Any) -> Optional[str]:
         return None
     value = str(value).strip()
     return value or None
+
+
+_UNAVAILABLE_VIDEO_TITLES = frozenset(
+    {
+        "",
+        "untitled",
+        "[deleted video]",
+        "deleted video",
+        "[private video]",
+        "private video",
+        "unavailable video",
+        "[unavailable video]",
+    }
+)
+_UNAVAILABLE_VIDEO_ARTISTS = frozenset({"", "unknown artist"})
+
+
+def _is_unavailable_youtube_entry(entry: Dict[str, Any]) -> bool:
+    """True for the empty placeholder yt-dlp emits for unavailable videos.
+
+    Those entries carry no title/uploader and a zero duration (rendered by the
+    app as "Untitled" / "Unknown Artist" / 0:00), so they can never download.
+    """
+    title = (_clean(entry.get("title")) or "").casefold()
+    artist = (
+        _clean(entry.get("uploader"))
+        or _clean(entry.get("artist"))
+        or ""
+    ).casefold()
+    raw_duration = entry.get("duration")
+    try:
+        duration = float(raw_duration or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    return (
+        duration <= 0
+        and title in _UNAVAILABLE_VIDEO_TITLES
+        and artist in _UNAVAILABLE_VIDEO_ARTISTS
+    )
 
 
 def _get_thumbnail_url(info: Dict[str, Any]) -> Optional[str]:
@@ -2552,6 +2593,8 @@ class TrackDownloader:
                 return songs
             for entry in info["entries"]:
                 if not entry:
+                    continue
+                if _is_unavailable_youtube_entry(entry):
                     continue
                 video_id = entry.get("id")
                 if not video_id:

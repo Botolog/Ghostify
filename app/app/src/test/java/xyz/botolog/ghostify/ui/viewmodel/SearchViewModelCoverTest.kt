@@ -19,6 +19,8 @@ import xyz.botolog.ghostify.data.db.dao.PlaylistDao
 import xyz.botolog.ghostify.data.db.dao.SongDao
 import xyz.botolog.ghostify.data.db.entity.PlaylistEntity
 import xyz.botolog.ghostify.data.db.entity.SongEntity
+import xyz.botolog.ghostify.data.model.SongStatus as CanonicalSongStatus
+import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.ui.util.resolveCoverImageModel
 import java.io.File
 
@@ -180,5 +182,42 @@ class SearchViewModelCoverTest {
         )
         assertNull(playlist.coverArtLocalPath)
         assertNull(song.coverArtLocalPath)
+    }
+
+    @Test
+    fun erroredSongsAreHiddenFromSearchWhenPreferenceIsEnabled() = runTest {
+        val playlist = PlaylistEntity(
+            id = "pl-1",
+            spotifyId = "spotify-pl-1",
+            name = "Chill",
+        )
+        val failed = SongEntity(
+            id = "s-failed",
+            playlistId = "pl-1",
+            spotifyId = "spotify-s-failed",
+            title = "Failed Song",
+            artists = "Artist",
+            status = CanonicalSongStatus.FAILED,
+        )
+        val good = SongEntity(
+            id = "s-good",
+            playlistId = "pl-1",
+            spotifyId = "spotify-s-good",
+            title = "Good Song",
+            artists = "Artist",
+        )
+        val settings = mockk<SettingsRepository>()
+        coEvery { settings.getHideFailedSongs() } returns true
+        viewModel.clear()
+        viewModel = SearchViewModel(playlistDao, songDao, settings)
+        coEvery { playlistDao.searchByName("song") } returns emptyList()
+        coEvery { songDao.searchByTitleOrArtist("song") } returns listOf(failed, good)
+        coEvery { playlistDao.getById("pl-1") } returns playlist
+
+        viewModel.onQueryChange("song")
+        advanceTimeBy(400L)
+        advanceUntilIdle()
+
+        assertEquals(listOf("s-good"), viewModel.state.value.songResults.map { it.songId })
     }
 }

@@ -6,6 +6,7 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import xyz.botolog.ghostify.data.model.SongStatus
+import xyz.botolog.ghostify.data.model.isUnavailableTrackMetadata
 
 /**
  * A track belonging to a playlist.
@@ -133,3 +134,9 @@ data class SongEntity(
     @ColumnInfo(name = "mstream_filepath")
     val mstreamFilepath: String? = null,
 )
+
+/**
+ * True when this row is an unavailable-video placeholder rather than a real track.
+ */
+fun SongEntity.isUnavailablePlaceholder(): Boolean =
+    isUnavailableTrackMetadata(title, artists, durationMs.toLong())

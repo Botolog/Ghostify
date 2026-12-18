@@ -18,7 +18,7 @@ object DownloadSelector {
     fun select(songs: List<SongRecord>): List<SongRecord> {
         Timber.i("DownloadSelector.select: START")
         val result = songs
-            .filter { it.status.isDownloadable }
+            .filter { it.status.isDownloadable && !it.isUnavailablePlaceholder }
             .sortedBy { it.position }
         Timber.i("DownloadSelector.select: returning ${result.size} songs")
         return result

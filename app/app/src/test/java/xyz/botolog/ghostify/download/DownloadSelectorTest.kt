@@ -36,6 +36,18 @@ class DownloadSelectorTest {
     }
 
     @Test
+    fun `ignores unavailable placeholder rows`() {
+        val placeholder = song("pending-placeholder", 0, DownloadStatus.PENDING).copy(
+            title = "Untitled",
+            artists = "Unknown Artist",
+            durationMs = 0,
+        )
+        val visible = song("real", 1, DownloadStatus.PENDING)
+        val result = DownloadSelector.select(listOf(placeholder, visible))
+        assertEquals(listOf("real"), result.map { it.id })
+    }
+
+    @Test
     fun `empty list returns empty`() {
         assertEquals(emptyList<SongRecord>(), DownloadSelector.select(emptyList()))
     }

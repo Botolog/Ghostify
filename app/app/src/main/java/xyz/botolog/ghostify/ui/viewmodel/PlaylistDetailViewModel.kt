@@ -1,9 +1,11 @@
 package xyz.botolog.ghostify.ui.viewmodel
 
+import xyz.botolog.ghostify.data.db.entity.isUnavailablePlaceholder
 import xyz.botolog.ghostify.data.model.PlaylistOrigin
 import xyz.botolog.ghostify.data.model.SongStatus as DataSongStatus
 import xyz.botolog.ghostify.data.repo.DeletePlaylistUseCase
 import xyz.botolog.ghostify.data.repo.PlaylistRepository
+import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.data.repo.SongRepository
 import xyz.botolog.ghostify.download.DownloadManager
 import xyz.botolog.ghostify.download.DownloadRunState
@@ -36,6 +38,7 @@ import java.io.File
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 
@@ -73,6 +76,7 @@ class PlaylistDetailViewModel(
     private val player: PlayerController,
     private val deletion: DeletePlaylistUseCase,
     private val mstreamSync: MStreamSyncController? = null,
+    private val settings: SettingsRepository? = null,
 ) : ContractViewModel(), PlaylistDetailContract {
 
     private val _state = MutableStateFlow(PlaylistDetailUiState(playlistId = playlistId))
@@ -134,20 +138,27 @@ class PlaylistDetailViewModel(
     init {
         Timber.i("PlaylistDetailViewModel: init")
         launch {
+            val hideFailedSongsFlow = settings?.observeHideFailedSongs() ?: flowOf(false)
             combine(
                 repo.observePlaylist(playlistId),
                 repo.observeSongs(playlistId),
-                downloads.observeProgress(playlistId),
+                combine(downloads.observeProgress(playlistId), hideFailedSongsFlow) { progress, hide ->
+                    progress to hide
+                },
                 syncing,
                 error,
-            ) { playlist, songs, progress, isSyncing, loadError ->
-                val songsHash = songs.hashCode()
+            ) { playlist, songs, progressAndHide, isSyncing, loadError ->
+                val (progress, hideFailedSongs) = progressAndHide
+                val visibleSongs = songs
+                    .filterNot { it.isUnavailablePlaceholder() }
+                    .filterNot { hideFailedSongs && it.status == DataSongStatus.FAILED }
+                val songsHash = visibleSongs.hashCode()
                 if (songsHash != lastSongsHash) {
                     lastSongsHash = songsHash
-                    cachedTracks = songs.sortedBy { it.position }.map { it.toTrackUi() }
-                    cachedTotalDurationMs = songs.sumOf { it.durationMs.toLong() }
+                    cachedTracks = visibleSongs.sortedBy { it.position }.map { it.toTrackUi() }
+                    cachedTotalDurationMs = visibleSongs.sumOf { it.durationMs.toLong() }
                     cachedTotalFileSizeBytes = withContext(Dispatchers.IO) {
-                        songs.sumOf { song ->
+                        visibleSongs.sumOf { song ->
                             song.fileSize ?: fileSizeCache.getOrPut(song.id) {
                                 song.filePath?.let { path ->
                                     try {
@@ -283,6 +294,7 @@ class PlaylistDetailViewModel(
         launch {
             val batchSize = 200
             val firstBatch = songRepo.getDownloadedSongsBatch(playlistId, batchSize, 0)
+                .filterNot { it.isUnavailablePlaceholder() }
                 .filter { it.status == DataSongStatus.DOWNLOADED && !it.filePath.isNullOrBlank() }
                 .sortedBy { it.position }
                 .map { it.toPlayerSong() }
@@ -292,7 +304,8 @@ class PlaylistDetailViewModel(
                 loadMore = { offset ->
                     val raw = songRepo.getDownloadedSongsBatch(playlistId, batchSize, offset)
                     if (raw.isEmpty()) return@playPlaylistLazy null
-                    raw.filter { it.status == DataSongStatus.DOWNLOADED && !it.filePath.isNullOrBlank() }
+                    raw.filterNot { it.isUnavailablePlaceholder() }
+                        .filter { it.status == DataSongStatus.DOWNLOADED && !it.filePath.isNullOrBlank() }
                         .sortedBy { it.position }
                         .map { it.toPlayerSong() }
                 },
@@ -342,6 +355,7 @@ class PlaylistDetailViewModel(
         launch {
             val batchSize = 200
             val firstBatch = songRepo.getDownloadedSongsBatch(playlistId, batchSize, 0)
+                .filterNot { it.isUnavailablePlaceholder() }
                 .filter { it.status == DataSongStatus.DOWNLOADED && !it.filePath.isNullOrBlank() }
                 .sortedBy { it.position }
                 .map { it.toPlayerSong() }
@@ -352,7 +366,8 @@ class PlaylistDetailViewModel(
                 loadMore = { offset ->
                     val raw = songRepo.getDownloadedSongsBatch(playlistId, batchSize, offset)
                     if (raw.isEmpty()) return@playPlaylistLazy null
-                    raw.filter { it.status == DataSongStatus.DOWNLOADED && !it.filePath.isNullOrBlank() }
+                    raw.filterNot { it.isUnavailablePlaceholder() }
+                        .filter { it.status == DataSongStatus.DOWNLOADED && !it.filePath.isNullOrBlank() }
                         .sortedBy { it.position }
                         .map { it.toPlayerSong() }
                 },
@@ -465,6 +480,7 @@ class PlaylistDetailViewModel(
             return
         }
         val songs = songRepo.getSongs(playlistId)
+            .filterNot { it.isUnavailablePlaceholder() }
         if (songs.size < 2) return
         val orderedIds = sortedTrackIds(songs.map { it.toTrackUi() }, specification)
         val changed = repo.applySongOrder(playlistId, orderedIds)
@@ -478,6 +494,7 @@ class PlaylistDetailViewModel(
      * Returns all downloaded songs in this playlist, sorted by position.
      */
     private suspend fun getDownloadedSongs() = songRepo.getSongs(playlistId)
+        .filterNot { it.isUnavailablePlaceholder() }
         .filter { it.status == DataSongStatus.DOWNLOADED && !it.filePath.isNullOrBlank() }
         .sortedBy { it.position }
         .map { it.toPlayerSong() }
@@ -514,8 +531,8 @@ class PlaylistDetailViewModel(
             coverUrl = playlist.coverUrl,
             coverArtLocalPath = playlist.coverArtLocalPath,
             tracks = cachedTracks,
-            downloadedCount = downloaded,
-            trackCount = playlist.trackCount,
+            downloadedCount = downloaded.coerceAtMost(cachedTracks.size),
+            trackCount = cachedTracks.size,
             loading = false,
             isDownloadingAll = isRunning,
             downloadAllProgress = if (isRunning) progress.overallPercent.toInt() else null,

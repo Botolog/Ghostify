@@ -70,6 +70,9 @@ interface SettingsContract {
      */
     fun setShowQueueCovers(enabled: Boolean)
 
+    /** Visually hide failed/errored songs from playlist track lists. */
+    fun setHideFailedSongs(enabled: Boolean)
+
     fun setLoopPlaylists(enabled: Boolean)
 
     /**
@@ -226,6 +229,7 @@ interface SettingsContract {
         val autoDownloadOnAdd: Boolean = false,
         val landscapeControlsSide: String = "left",
         val showQueueCovers: Boolean = true,
+        val hideFailedSongs: Boolean = false,
         val loopPlaylists: Boolean = true,
         val appScale: Float = 1.0f,
         val cacheStats: CacheStats = CacheStats(0, 0),

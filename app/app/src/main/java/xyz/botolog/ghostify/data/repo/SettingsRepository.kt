@@ -38,6 +38,9 @@ class SettingsRepository(private val settingDao: SettingDao) {
         /** Preference key for showing album covers in the queue editor. */
         const val KEY_SHOW_QUEUE_COVERS = "show_queue_covers"
 
+        /** Preference key for visually hiding failed/errored songs in track lists. */
+        const val KEY_HIDE_FAILED_SONGS = "hide_failed_songs"
+
         const val KEY_LOOP_PLAYLISTS = "loop_playlists"
 
         /** Preference key for the full-player layout mode. */
@@ -99,6 +102,9 @@ class SettingsRepository(private val settingDao: SettingDao) {
 
         /** Default show-queue-covers flag. */
         const val DEFAULT_SHOW_QUEUE_COVERS = true
+
+        /** Default hide-failed-songs flag (off: errored songs remain visible). */
+        const val DEFAULT_HIDE_FAILED_SONGS = false
 
         const val DEFAULT_LOOP_PLAYLISTS = true
 
@@ -395,6 +401,32 @@ class SettingsRepository(private val settingDao: SettingDao) {
     suspend fun setShowQueueCovers(value: Boolean) {
         Timber.i("SettingsRepository.setShowQueueCovers: START")
         set(KEY_SHOW_QUEUE_COVERS, value.toString())
+    }
+
+    // ── hide_failed_songs ─────────────────────────────────────────────
+
+    /**
+     * Observes whether failed/errored songs should be visually hidden in track lists.
+     *
+     * Purely a display preference: rows remain persisted and downloadable/retryable.
+     */
+    fun observeHideFailedSongs(): Flow<Boolean> {
+        Timber.i("SettingsRepository.observeHideFailedSongs: START")
+        val result = observe(KEY_HIDE_FAILED_SONGS, DEFAULT_HIDE_FAILED_SONGS.toString())
+            .map { parseBooleanSetting(it, DEFAULT_HIDE_FAILED_SONGS) }
+        Timber.i("SettingsRepository.observeHideFailedSongs: returning $result")
+        return result
+    }
+
+    suspend fun getHideFailedSongs(): Boolean =
+        parseBooleanSetting(
+            get(KEY_HIDE_FAILED_SONGS, DEFAULT_HIDE_FAILED_SONGS.toString()),
+            DEFAULT_HIDE_FAILED_SONGS,
+        )
+
+    suspend fun setHideFailedSongs(value: Boolean) {
+        Timber.i("SettingsRepository.setHideFailedSongs: START")
+        set(KEY_HIDE_FAILED_SONGS, value.toString())
     }
 
     fun observeLoopPlaylists(): Flow<Boolean> =

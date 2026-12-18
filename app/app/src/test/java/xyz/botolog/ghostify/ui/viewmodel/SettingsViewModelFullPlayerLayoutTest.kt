@@ -50,6 +50,7 @@ class SettingsViewModelFullPlayerLayoutTest {
         every { settings.observeStorageDir() } returns flowOf("ghostify")
         every { settings.observeLandscapeControlsSide() } returns flowOf("left")
         every { settings.observeShowQueueCovers() } returns flowOf(false)
+        every { settings.observeHideFailedSongs() } returns flowOf(false)
         every { settings.observeLoopPlaylists() } returns flowOf(true)
         every { settings.observeIncludePreReleaseUpdates() } returns flowOf(false)
         every { settings.observeAppScale() } returns flowOf(1.0f)
@@ -123,6 +124,25 @@ class SettingsViewModelFullPlayerLayoutTest {
 
         coVerify(exactly = 1) { settings.setFullPlayerLayout("compact") }
 
+        viewModel.clear()
+    }
+
+    @Test
+    fun hideFailedSongsReachesStateAndPersists() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        every { settings.observeFullPlayerLayout() } returns flowOf("normal")
+        val hideFlow = MutableStateFlow(false)
+        every { settings.observeHideFailedSongs() } returns hideFlow
+        coEvery { settings.setHideFailedSongs(any()) } returns Unit
+
+        val viewModel = createViewModel()
+        assertEquals(false, viewModel.state.value.hideFailedSongs)
+
+        hideFlow.value = true
+        assertEquals(true, viewModel.state.value.hideFailedSongs)
+
+        viewModel.setHideFailedSongs(false)
+        coVerify(exactly = 1) { settings.setHideFailedSongs(false) }
         viewModel.clear()
     }
 

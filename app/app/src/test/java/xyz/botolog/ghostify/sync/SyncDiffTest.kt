@@ -982,6 +982,33 @@ class SyncDiffTest {
     }
 
     @Test
+    fun unavailableRemotePlaceholderIsNotInsertedAndExistingPlaceholderIsRemoved() {
+        val placeholderRemote = track(
+            spotifyId = "gone",
+            title = "Untitled",
+            artists = "Unknown Artist",
+            durationMs = 0,
+        )
+        val goodRemote = track(spotifyId = "good", position = 1)
+        val storedPlaceholder = song(
+            spotifyId = "gone",
+            title = "Untitled",
+            artists = "Unknown Artist",
+            durationMs = 0,
+            status = SongStatus.FAILED,
+        )
+        val plan = compute(
+            remoteTracks = listOf(placeholderRemote, goodRemote),
+            stored = listOf(storedPlaceholder),
+        )
+
+        assertEquals(1, plan.finalTrackCount)
+        assertEquals(listOf("good"), plan.inserts.map { it.spotifyId })
+        assertEquals(listOf("gone"), plan.deleteSpotifyIds)
+        assertEquals(listOf(plan.inserts.single().id), plan.enqueueIds)
+    }
+
+    @Test
     fun largeListAllRemoved() {
         val stored = (0..999).map { i ->
             song(spotifyId = "s$i", status = SongStatus.DOWNLOADED, filePath = "/s$i.mp3")
@@ -1006,4 +1033,5 @@ class FakeLocalFileStore : LocalFileStore {
     override fun delete(filePath: String) {
         existingPaths.remove(filePath)
     }
+
 }

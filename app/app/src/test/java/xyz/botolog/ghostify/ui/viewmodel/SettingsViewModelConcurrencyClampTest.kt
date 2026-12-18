@@ -57,6 +57,7 @@ class SettingsViewModelConcurrencyClampTest {
         every { settings.observeStorageDir() } returns flowOf("ghostify")
         every { settings.observeLandscapeControlsSide() } returns flowOf("left")
         every { settings.observeShowQueueCovers() } returns flowOf(true)
+        every { settings.observeHideFailedSongs() } returns flowOf(false)
         every { settings.observeLoopPlaylists() } returns flowOf(true)
         every { settings.observeFullPlayerLayout() } returns flowOf("normal")
         every { settings.observeIncludePreReleaseUpdates() } returns flowOf(false)

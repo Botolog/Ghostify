@@ -4,8 +4,10 @@ import xyz.botolog.ghostify.data.db.TransactionRunner
 import xyz.botolog.ghostify.data.db.dao.SongDao
 import xyz.botolog.ghostify.data.db.dao.updateStatusInChunks
 import xyz.botolog.ghostify.data.db.entity.SongEntity
+import xyz.botolog.ghostify.data.db.entity.isUnavailablePlaceholder
 import xyz.botolog.ghostify.data.model.SongStatus
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import timber.log.Timber
 
 /**
@@ -33,6 +35,7 @@ class SongRepository(
     fun observeSongs(playlistId: String): Flow<List<SongEntity>> {
         Timber.i("SongRepository.observeSongs: START")
         val result = songDao.observeSongsForPlaylist(playlistId)
+            .map { songs -> songs.filterNot { it.isUnavailablePlaceholder() } }
         Timber.i("SongRepository.observeSongs: returning $result")
         return result
     }
@@ -47,6 +50,7 @@ class SongRepository(
     fun observeSongsByStatus(playlistId: String, statuses: List<SongStatus>): Flow<List<SongEntity>> {
         Timber.i("SongRepository.observeSongsByStatus: START")
         val result = songDao.observeSongsByStatus(playlistId, statuses)
+            .map { songs -> songs.filterNot { it.isUnavailablePlaceholder() } }
         Timber.i("SongRepository.observeSongsByStatus: returning $result")
         return result
     }
@@ -60,6 +64,7 @@ class SongRepository(
     suspend fun getSongs(playlistId: String): List<SongEntity> {
         Timber.i("SongRepository.getSongs: START")
         val result = songDao.getSongsForPlaylist(playlistId)
+            .filterNot { it.isUnavailablePlaceholder() }
         Timber.i("SongRepository.getSongs: returning $result")
         return result
     }
@@ -74,6 +79,7 @@ class SongRepository(
      */
     suspend fun getDownloadedSongsBatch(playlistId: String, limit: Int, offset: Int): List<SongEntity> {
         return songDao.getDownloadedSongsPaged(playlistId, limit, offset)
+            .filterNot { it.isUnavailablePlaceholder() }
     }
 
     /**
@@ -86,6 +92,7 @@ class SongRepository(
     suspend fun getSongsByStatus(playlistId: String, statuses: List<SongStatus>): List<SongEntity> {
         Timber.i("SongRepository.getSongsByStatus: START")
         val result = songDao.getSongsByStatus(playlistId, statuses)
+            .filterNot { it.isUnavailablePlaceholder() }
         Timber.i("SongRepository.getSongsByStatus: returning $result")
         return result
     }
@@ -98,7 +105,7 @@ class SongRepository(
      */
     suspend fun getSong(id: String): SongEntity? {
         Timber.i("SongRepository.getSong: START")
-        val result = songDao.getById(id)
+        val result = songDao.getById(id)?.takeUnless { it.isUnavailablePlaceholder() }
         Timber.i("SongRepository.getSong: returning $result")
         return result
     }
@@ -209,7 +216,8 @@ class SongRepository(
      */
     suspend fun countForPlaylist(playlistId: String): Int {
         Timber.i("SongRepository.countForPlaylist: START")
-        val result = songDao.countForPlaylist(playlistId)
+        val result = songDao.getSongsForPlaylist(playlistId)
+            .count { !it.isUnavailablePlaceholder() }
         Timber.i("SongRepository.countForPlaylist: returning $result")
         return result
     }
