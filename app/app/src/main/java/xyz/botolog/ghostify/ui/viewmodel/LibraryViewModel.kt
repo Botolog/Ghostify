@@ -14,6 +14,7 @@ import xyz.botolog.ghostify.ui.contract.LibraryContract
 import xyz.botolog.ghostify.ui.contract.LibraryContract.LibraryUiState
 import xyz.botolog.ghostify.ui.model.PlaylistUi
 import xyz.botolog.ghostify.ui.model.PlaylistStatus as UiPlaylistStatus
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -49,6 +50,7 @@ class LibraryViewModel(
     private val deletion: DeletePlaylistUseCase,
     private val settings: SettingsRepository? = null,
     private val mstreamSync: MStreamSyncController? = null,
+    private val backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ContractViewModel(), LibraryContract {
 
     private val _state = MutableStateFlow(LibraryUiState())
@@ -79,7 +81,7 @@ class LibraryViewModel(
                 // Mapping every playlist row is driven by each playlist's progress
                 // stream; keep it off Main so a library of downloading playlists
                 // never blocks the UI thread.
-                .flowOn(Dispatchers.Default)
+                .flowOn(backgroundDispatcher)
                 .catch { e ->
                     Timber.e(e, "LibraryViewModel: playlist stream FAILED")
                     _state.update { it.copy(loading = false) }

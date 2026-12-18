@@ -7,6 +7,9 @@ import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -39,7 +42,6 @@ class LibraryViewModelMStreamTest {
 
     @Before
     fun setUp() {
-        Dispatchers.setMain(Dispatchers.Unconfined)
         repo = mockk()
         every { repo.observePlaylists() } returns flowOf(emptyList())
         downloads = mockk(relaxed = true)
@@ -58,6 +60,7 @@ class LibraryViewModelMStreamTest {
 
     @Test
     fun loadsOnlyUnlinkedServerPlaylistsWhenEnabled() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
         controller.listed = listOf(
             MStreamServerPlaylistInfo("Road", alreadyInLibrary = false),
             MStreamServerPlaylistInfo("Local copy", alreadyInLibrary = true),
@@ -76,6 +79,7 @@ class LibraryViewModelMStreamTest {
 
     @Test
     fun disabledSyncHidesTheServerSection() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
         coEvery { settings.getMStreamEnabled() } returns false
         val viewModel = createViewModel()
 
@@ -89,6 +93,7 @@ class LibraryViewModelMStreamTest {
 
     @Test
     fun restorePreparesRowsQueuesDownloadsAndOpensPlaylist() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
         controller.listed = listOf(MStreamServerPlaylistInfo("Road", alreadyInLibrary = false))
         controller.prepared = MStreamRestoreResult(
             playlistId = "p1",
@@ -110,12 +115,13 @@ class LibraryViewModelMStreamTest {
         advanceUntilIdle()
     }
 
-    private fun createViewModel() = LibraryViewModel(
+    private fun TestScope.createViewModel() = LibraryViewModel(
         repo = repo,
         downloads = downloads,
         deletion = deletion,
         settings = settings,
         mstreamSync = controller,
+        backgroundDispatcher = StandardTestDispatcher(testScheduler),
     )
 
     private class FakeController : MStreamSyncController {

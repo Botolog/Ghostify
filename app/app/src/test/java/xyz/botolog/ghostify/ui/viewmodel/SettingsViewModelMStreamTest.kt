@@ -133,6 +133,7 @@ class SettingsViewModelMStreamTest {
         assertEquals("Archive", viewModel.state.value.mstreamSelectedLibrary)
 
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -153,6 +154,7 @@ class SettingsViewModelMStreamTest {
         assertFalse(credentials.hasCredential())
         assertFalse(viewModel.state.value.mstreamHasCredential)
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -174,6 +176,7 @@ class SettingsViewModelMStreamTest {
 
         coVerify(exactly = 1) { settings.setMStreamEnabled(true) }
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -256,6 +259,7 @@ class SettingsViewModelMStreamTest {
         assertEquals("Connected. Found 2 libraries.", state.mstreamTestMessage)
         coVerify { settings.setMStreamLibrary("Music") }
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -276,6 +280,7 @@ class SettingsViewModelMStreamTest {
         assertEquals(listOf("Music"), state.mstreamLibraries)
         assertTrue(state.mstreamTestMessage!!.contains("Uploads are disabled"))
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -297,6 +302,7 @@ class SettingsViewModelMStreamTest {
         assertTrue(state.mstreamLibraries.isEmpty())
         coVerify(exactly = 0) { settings.setMStreamLibrary(any()) }
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -321,6 +327,7 @@ class SettingsViewModelMStreamTest {
             state.mstreamSyncMessage,
         )
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -337,6 +344,7 @@ class SettingsViewModelMStreamTest {
             viewModel.state.value.mstreamSyncMessage,
         )
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -353,6 +361,7 @@ class SettingsViewModelMStreamTest {
         assertFalse(viewModel.state.value.mstreamSyncing)
         assertEquals("Could not reach the mStream server.", viewModel.state.value.mstreamSyncMessage)
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -392,6 +401,7 @@ class SettingsViewModelMStreamTest {
         assertEquals("Restored 'Road' (2 tracks, 1 downloaded, 1 failed).", state.mstreamRestoreMessage)
         assertTrue(state.mstreamServerPlaylists.first { it.name == "Road" }.alreadyInLibrary)
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     @Test
@@ -415,6 +425,7 @@ class SettingsViewModelMStreamTest {
         assertNull(viewModel.state.value.mstreamRestoringPlaylist)
         assertEquals("Server playlist not found.", viewModel.state.value.mstreamRestoreMessage)
         viewModel.clear()
+        advanceUntilIdle()
     }
 
     private class FakeController : MStreamSyncController {
