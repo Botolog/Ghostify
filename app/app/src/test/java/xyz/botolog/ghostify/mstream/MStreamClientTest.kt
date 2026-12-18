@@ -3,6 +3,7 @@ package xyz.botolog.ghostify.mstream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -305,6 +306,63 @@ class MStreamClientTest {
         val networkError = expectMStreamError { networkClient.uploadAudio(file, "/Music/Ghostify") }
         assertEquals(MStreamErrorKind.NETWORK, networkError.kind)
         file.delete()
+    }
+
+    @Test
+    fun probeAudioUsesHeadAndParsesExistingSizeAndMissingFile() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueJson(FakeTransport.ok("""{"token":"jwt-1","vpaths":["Music"]}"""))
+        transport.enqueueJson(
+            MStreamHttpResponse(
+                statusCode = 200,
+                headers = mapOf("content-length" to "1234"),
+            ),
+        )
+        val client = client(transport)
+
+        val found = client.probeAudio("Music/Ghostify/Road/a.mp3")
+
+        assertEquals(MStreamRemoteFile(exists = true, size = 1234), found)
+        val probeCall = transport.jsonCalls[1]
+        assertEquals("HEAD", probeCall.method)
+        assertEquals(
+            "https://music.example.com/media/Music/Ghostify/Road/a.mp3",
+            probeCall.url,
+        )
+        assertEquals("jwt-1", probeCall.headers["x-access-token"])
+
+        val missingTransport = FakeTransport()
+        missingTransport.enqueueJson(FakeTransport.ok("""{"token":"jwt-2","vpaths":["Music"]}"""))
+        missingTransport.enqueueJson(FakeTransport.error(404))
+        val missingClient = client(missingTransport)
+        assertEquals(
+            MStreamRemoteFile(exists = false),
+            missingClient.probeAudio("Music/Ghostify/Road/gone.mp3"),
+        )
+    }
+
+    @Test
+    fun probeAudioReturnsNullWhenHeadIsUnsupportedAndRetriesUnauthorized() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueJson(FakeTransport.ok("""{"token":"jwt-1","vpaths":["Music"]}"""))
+        transport.enqueueJson(FakeTransport.error(405))
+        val client = client(transport)
+        assertNull(client.probeAudio("Music/Ghostify/Road/a.mp3"))
+
+        val retryTransport = FakeTransport()
+        retryTransport.enqueueJson(FakeTransport.ok("""{"token":"jwt-1","vpaths":["Music"]}"""))
+        retryTransport.enqueueJson(FakeTransport.error(401))
+        retryTransport.enqueueJson(FakeTransport.ok("""{"token":"jwt-2","vpaths":["Music"]}"""))
+        retryTransport.enqueueJson(
+            MStreamHttpResponse(statusCode = 200, headers = mapOf("content-length" to "7")),
+        )
+        val retryClient = client(retryTransport)
+        assertEquals(
+            MStreamRemoteFile(exists = true, size = 7),
+            retryClient.probeAudio("Music/Ghostify/Road/a.mp3"),
+        )
+        assertEquals(4, retryTransport.jsonCalls.size)
+        assertEquals("HEAD", retryTransport.jsonCalls[3].method)
     }
 
     @Test

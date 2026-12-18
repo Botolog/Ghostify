@@ -24,6 +24,12 @@ internal data class MStreamSidecarPlaylist(
     val lastSyncedAt: Long? = null,
 )
 
+internal data class MStreamTrackFingerprint(
+    val fileSize: Long,
+    val sha256: String,
+    val fileModifiedAt: Long? = null,
+)
+
 internal data class MStreamSidecarSong(
     val filepath: String,
     val spotifyId: String? = null,
@@ -42,7 +48,16 @@ internal data class MStreamSidecarSong(
     val ytChannel: String? = null,
     val bitrate: Int? = null,
     val addedAt: Long? = null,
-)
+    val fileSize: Long? = null,
+    val sha256: String? = null,
+    val fileModifiedAt: Long? = null,
+) {
+    internal fun toFingerprint(): MStreamTrackFingerprint? {
+        val size = fileSize ?: return null
+        val hash = sha256?.takeIf { it.isNotBlank() } ?: return null
+        return MStreamTrackFingerprint(size, hash, fileModifiedAt)
+    }
+}
 
 internal data class MStreamSidecar(
     val playlist: MStreamSidecarPlaylist,
@@ -54,16 +69,18 @@ internal object MStreamPlaylistSidecar {
     /** File name written inside each playlist folder; not an audio extension. */
     const val FILE_NAME = "ghostify-playlist.ghostify"
 
-    private const val SCHEMA = 2
+    private const val SCHEMA = 3
 
     fun encode(
         playlist: PlaylistEntity,
         songs: List<SongEntity>,
         pathOverrides: Map<String, String> = emptyMap(),
+        fingerprints: Map<String, MStreamTrackFingerprint> = emptyMap(),
     ): String {
         val songRows = songs.mapNotNull { song ->
             val path = pathOverrides[song.id] ?: song.mstreamFilepath
             if (path.isNullOrBlank()) return@mapNotNull null
+            val fingerprint = fingerprints[song.id]
             linkedMapOf<String, Any?>(
                 "filepath" to path,
                 "spotifyId" to song.spotifyId,
@@ -82,6 +99,9 @@ internal object MStreamPlaylistSidecar {
                 "ytChannel" to song.ytChannel,
                 "bitrate" to song.bitrate,
                 "addedAt" to song.addedAt,
+                "fileSize" to fingerprint?.fileSize,
+                "sha256" to fingerprint?.sha256,
+                "fileModifiedAt" to fingerprint?.fileModifiedAt,
             )
         }
         return SimpleJson.stringify(
@@ -153,6 +173,9 @@ internal object MStreamPlaylistSidecar {
             ytChannel = map.text("ytChannel"),
             bitrate = map.number("bitrate")?.toInt(),
             addedAt = map.number("addedAt")?.toLong(),
+            fileSize = map.number("fileSize")?.toLong(),
+            sha256 = map.text("sha256"),
+            fileModifiedAt = map.number("fileModifiedAt")?.toLong(),
         )
     }
 

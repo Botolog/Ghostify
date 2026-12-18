@@ -243,6 +243,12 @@ class PlaylistDetailViewModel(
                             MStreamSyncOutcome.Disabled -> error.value = "Enable mStream sync in Settings first."
                         }
                     }
+                    val hasMissingAudio = runCatching {
+                        repo.getSongs(playlistId).any {
+                            it.status == DataSongStatus.PENDING || it.status == DataSongStatus.FAILED
+                        }
+                    }.getOrDefault(false)
+                    if (hasMissingAudio) downloads.downloadAll(playlistId)
                     return@launch
                 }
                 val result = syncer.syncPlaylist(playlistId)

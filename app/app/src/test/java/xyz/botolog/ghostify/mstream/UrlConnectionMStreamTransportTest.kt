@@ -11,6 +11,40 @@ import kotlin.concurrent.thread
 class UrlConnectionMStreamTransportTest {
 
     @Test
+    fun probeSendsHeadAndExposesContentLengthHeader() {
+        val server = ServerSocket(0)
+        var requestLine: String? = null
+        val serverThread = thread(start = true) {
+            server.accept().use { socket ->
+                socket.soTimeout = 1500
+                val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                requestLine = reader.readLine()
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
+                socket.getOutputStream().write(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 456\r\nConnection: close\r\n\r\n"
+                        .toByteArray(),
+                )
+                socket.getOutputStream().flush()
+            }
+        }
+        try {
+            val response = UrlConnectionMStreamTransport().probe(
+                "http://127.0.0.1:${server.localPort}/media/a.mp3",
+                mapOf("x-access-token" to "tok"),
+            )
+            serverThread.join(5000)
+            assertEquals(200, response.statusCode)
+            assertEquals("456", response.header("content-length"))
+            assertTrue(requestLine!!.startsWith("HEAD "))
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
     fun uploadSendsWellFormedMultipartBodyWithInterpolatedHeaders() {
         val server = ServerSocket(0)
         var captured: String? = null

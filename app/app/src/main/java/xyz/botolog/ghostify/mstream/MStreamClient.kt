@@ -304,6 +304,43 @@ class MStreamClient(
         }
     }
 
+    override suspend fun probeAudio(filepath: String): MStreamRemoteFile? {
+        if (filepath.isBlank()) return null
+        return withContext(Dispatchers.IO) {
+            var attempt = 0
+            while (true) {
+                ensureAuthenticated()
+                val headers = mapOf(
+                    "Accept" to "*/*",
+                    "x-access-token" to (jwt ?: throw notAuthenticated()),
+                )
+                val response = perform {
+                    transport.probe(
+                        url = apiUrl("/media/${MStreamUrl.encodePath(filepath)}"),
+                        headers = headers,
+                    )
+                }
+                if (response.statusCode == 401 && attempt == 0) {
+                    invalidateSession()
+                    attempt++
+                    continue
+                }
+                return@withContext when (response.statusCode) {
+                    in 200..299 -> MStreamRemoteFile(
+                        exists = true,
+                        size = response.header("content-length")?.trim()?.toLongOrNull(),
+                    )
+                    404, 410 -> MStreamRemoteFile(exists = false)
+                    // HEAD unsupported or an unexpected server response: let the
+                    // caller fall back to its local manifest instead of reuploading.
+                    else -> null
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            null
+        }
+    }
+
     override suspend fun downloadAudio(filepath: String, destination: File) {
         withContext(Dispatchers.IO) { downloadAudioBlocking(filepath, destination, null) }
     }
@@ -733,8 +770,18 @@ class UrlConnectionMStreamTransport : MStreamHttpTransport {
 
     private fun readResponse(connection: HttpURLConnection): MStreamHttpResponse {
         val status = connection.responseCode
+        val headers = buildMap {
+            connection.headerFields.forEach { (key, values) ->
+                if (!key.isNullOrBlank() && values != null) {
+                    put(key.lowercase(), values.joinToString(", "))
+                }
+            }
+        }
+        if (connection.requestMethod.equals("HEAD", ignoreCase = true)) {
+            return MStreamHttpResponse(status, headers = headers)
+        }
         val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-        return MStreamHttpResponse(status, readAll(stream))
+        return MStreamHttpResponse(status, readAll(stream), headers)
     }
 
     private fun readAll(stream: java.io.InputStream?): ByteArray {

@@ -234,9 +234,7 @@ class GhostifyContainer(private val context: Application) {
                     mstreamSyncScope.launch {
                         try {
                             val playlist = database.playlistDao().getById(playlistId)
-                            if (playlist != null &&
-                                playlist.origin != xyz.botolog.ghostify.data.model.PlaylistOrigin.MSTREAM
-                            ) {
+                            if (playlist != null) {
                                 mstreamSyncManager.syncPlaylist(playlistId)
                             }
                         } catch (e: Exception) {

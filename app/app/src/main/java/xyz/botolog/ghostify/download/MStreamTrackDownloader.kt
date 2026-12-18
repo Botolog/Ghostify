@@ -106,19 +106,45 @@ class MStreamTrackDownloader(
 }
 
 /**
- * Routes restored mStream tracks to [mstream] and everything else to [primary].
+ * Routes restored mStream tracks to [mstream] first, then falls back to
+ * [primary] (Spotify/YouTube) when the server copy is missing or broken.
+ *
+ * This keeps restored playlists usable after a server-side audio file is
+ * deleted: the missing path still carries the original track metadata and
+ * source id, so the regular downloader can fetch it and the next mStream sync
+ * will re-upload it.
  */
 class SourceAwareTrackDownloader(
     private val primary: TrackDownloader,
     private val mstream: TrackDownloader,
 ) : TrackDownloader {
 
-    override suspend fun download(song: SongRecord, onProgress: (Float) -> Unit): TrackDownloadResult =
-        if (!song.mstreamFilepath.isNullOrBlank()) {
-            mstream.download(song, onProgress)
-        } else {
-            primary.download(song, onProgress)
+    override suspend fun download(song: SongRecord, onProgress: (Float) -> Unit): TrackDownloadResult {
+        if (song.mstreamFilepath.isNullOrBlank()) {
+            return primary.download(song, onProgress)
         }
+        val remoteResult = try {
+            mstream.download(song, onProgress)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "SourceAwareTrackDownloader: mStream download FAILED for ${song.id}")
+            TrackDownloadResult(
+                songId = song.id,
+                error = DownloadError.Generic(e.message ?: "mStream download failed"),
+            )
+        }
+        if (remoteResult.isSuccess) return remoteResult
+        if (remoteResult.error is DownloadError.Canceled) return remoteResult
+
+        Timber.w(
+            "SourceAwareTrackDownloader: mStream download failed for %s (%s); falling back to original source",
+            song.id,
+            remoteResult.error?.message ?: "unknown error",
+        )
+        onProgress(0f)
+        return primary.download(song, onProgress)
+    }
 
     override suspend fun cancel(songId: String) {
         primary.cancel(songId)

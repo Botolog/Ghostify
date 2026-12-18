@@ -48,7 +48,17 @@ class MStreamPlaylistSidecarTest {
         )
 
         val decoded = MStreamPlaylistSidecar.decode(
-            MStreamPlaylistSidecar.encode(playlist, listOf(song)),
+            MStreamPlaylistSidecar.encode(
+                playlist,
+                listOf(song),
+                fingerprints = mapOf(
+                    "s1" to MStreamTrackFingerprint(
+                        fileSize = 4096,
+                        sha256 = "abc123",
+                        fileModifiedAt = 555,
+                    ),
+                ),
+            ),
         )
 
         assertNotNull(decoded)
@@ -80,6 +90,9 @@ class MStreamPlaylistSidecarTest {
         assertEquals("YT channel", restored.ytChannel)
         assertEquals(320, restored.bitrate)
         assertEquals(789L, restored.addedAt)
+        assertEquals(4096L, restored.fileSize)
+        assertEquals("abc123", restored.sha256)
+        assertEquals(555L, restored.fileModifiedAt)
     }
 
     @Test

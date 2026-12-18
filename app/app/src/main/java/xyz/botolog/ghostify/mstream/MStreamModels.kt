@@ -135,6 +135,12 @@ interface MStreamHttpTransport {
         fieldName: String = "file",
     ): MStreamHttpResponse
 
+    /** Sends a HEAD request, used to check whether a remote audio file exists. */
+    fun probe(
+        url: String,
+        headers: Map<String, String>,
+    ): MStreamHttpResponse = execute("HEAD", url, headers, null)
+
     /**
      * Streams a GET response into [destination].
      *
@@ -161,10 +167,22 @@ interface MStreamHttpTransport {
 data class MStreamHttpResponse(
     val statusCode: Int,
     val body: ByteArray = ByteArray(0),
+    /** Response headers keyed by lowercase name (for cheap HEAD probes). */
+    val headers: Map<String, String> = emptyMap(),
 ) {
     /** Decodes the body as UTF-8 text. */
     fun text(): String = body.toString(Charsets.UTF_8)
+
+    /** Looks up a response header case-insensitively. */
+    fun header(name: String): String? = headers[name.lowercase()]
+        ?: headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 }
+
+/** Cheap remote-file probe result for an audio path on mStream. */
+data class MStreamRemoteFile(
+    val exists: Boolean,
+    val size: Long? = null,
+)
 
 /**
  * Remote mStream operations used by [MStreamSyncManager].
@@ -202,6 +220,13 @@ interface MStreamRemote {
 
     /** Uploads one local audio file into [virtualDirectory]. */
     suspend fun uploadAudio(file: File, virtualDirectory: String)
+
+    /**
+     * Cheaply checks whether [filepath] exists on the server and, when the
+     * server exposes it, its Content-Length. Returns null when the probe is
+     * unavailable so callers can fall back to the local manifest.
+     */
+    suspend fun probeAudio(filepath: String): MStreamRemoteFile? = null
 
     /** Downloads one server audio file into [destination]. */
     suspend fun downloadAudio(filepath: String, destination: File)

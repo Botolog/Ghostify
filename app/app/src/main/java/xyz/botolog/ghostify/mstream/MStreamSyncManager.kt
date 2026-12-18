@@ -20,6 +20,7 @@ import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.file.MusicStore
 import timber.log.Timber
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 
 /**
@@ -400,28 +401,68 @@ class MStreamSyncManager(
         val desiredPrefix = library + "/Ghostify/" + playlistFolder + "/"
         val songs = songDao.getSongsForPlaylist(playlistId)
         val serverPaths = ArrayList<String>(songs.size)
-        val uploadedPaths = ArrayList<Pair<String, String>>()
+        val resolvedPaths = LinkedHashMap<String, String>()
+        val changedDbPaths = ArrayList<Pair<String, String>>()
+        val fingerprints = HashMap<String, MStreamTrackFingerprint>()
         var uploaded = 0
 
         try {
+            val previousSidecar = loadPlaylistSidecarAt(remote, library, playlistFolder)
+            val previousSongs = previousSidecar?.songs.orEmpty().entries.associate { (path, song) ->
+                normalizeServerPath(path) to song
+            }
             for (song in songs) {
-                val existingServerPath = song.mstreamFilepath?.takeIf { it.isNotBlank() }
-                if (existingServerPath != null && existingServerPath.startsWith(desiredPrefix)) {
-                    serverPaths.add(existingServerPath)
-                    continue
-                }
+                val existingRaw = song.mstreamFilepath?.takeIf { it.isNotBlank() }
+                val existingPath = existingRaw?.let(::normalizeServerPath)
+                val existingInFolder = existingPath != null &&
+                    existingPath.startsWith(desiredPrefix)
                 val localFile = song.filePath?.takeIf { it.isNotBlank() }?.let(::File)
-                if (song.status != SongStatus.DOWNLOADED || localFile == null || !localFile.isFile) {
-                    // Keep an older/foreign server path rather than dropping the
-                    // track when we cannot re-upload it into this playlist folder.
-                    existingServerPath?.let { serverPaths.add(it) }
-                    continue
+                val localUsable = song.status == SongStatus.DOWNLOADED &&
+                    localFile != null && localFile.isFile
+                val candidatePath = when {
+                    existingInFolder -> existingPath
+                    localUsable -> desiredPrefix + localFile!!.name
+                    else -> existingPath
+                } ?: continue
+
+                if (localUsable && localFile != null && candidatePath.startsWith(desiredPrefix)) {
+                    val prior = previousSongs[candidatePath]
+                    val fingerprint = fingerprintFor(localFile, prior)
+                    fingerprints[song.id] = fingerprint
+                    val priorMatches = prior != null &&
+                        prior.sha256 != null &&
+                        prior.fileSize == fingerprint.fileSize &&
+                        prior.sha256 == fingerprint.sha256
+                    // A brand-new track with no manifest entry can never be
+                    // skipped, so avoid spending even a HEAD request on it.
+                    val serverState = if (!existingInFolder && prior == null) {
+                        ServerFileState.Missing
+                    } else {
+                        val probe = probeServerFile(remote, candidatePath)
+                        when {
+                            probe == null -> ServerFileState.Unknown
+                            !probe.exists -> ServerFileState.Missing
+                            probe.size != null && probe.size != fingerprint.fileSize ->
+                                ServerFileState.SizeMismatch
+                            else -> ServerFileState.Present
+                        }
+                    }
+                    val canSkip = when (serverState) {
+                        ServerFileState.Present, ServerFileState.Unknown ->
+                            priorMatches || (existingInFolder && prior?.sha256 == null)
+                        ServerFileState.Missing, ServerFileState.SizeMismatch -> false
+                    }
+                    if (!canSkip) {
+                        remote.uploadAudio(localFile, virtualDirectory)
+                        uploaded++
+                    }
+                } else {
+                    previousSongs[candidatePath]?.toFingerprint()?.let { fingerprints[song.id] = it }
                 }
-                remote.uploadAudio(localFile, virtualDirectory)
-                val serverPath = desiredPrefix + localFile.name
-                uploadedPaths.add(song.id to serverPath)
-                serverPaths.add(serverPath)
-                uploaded++
+
+                resolvedPaths[song.id] = candidatePath
+                serverPaths.add(candidatePath)
+                if (existingRaw != candidatePath) changedDbPaths.add(song.id to candidatePath)
             }
 
             val oldName = playlist.mstreamPlaylistName?.takeIf { it.isNotBlank() }
@@ -440,7 +481,8 @@ class MStreamSyncManager(
                     lastSyncedAt = playlist.lastSyncedAt ?: now(),
                 ),
                 songs = songs,
-                pathOverrides = uploadedPaths.toMap(),
+                pathOverrides = resolvedPaths,
+                fingerprints = fingerprints,
             )
             val sidecarFile = createSidecarTempFile()
             try {
@@ -452,7 +494,7 @@ class MStreamSyncManager(
             }
             remote.savePlaylist(targetName, uniquePaths)
             playlistDao.setMstreamPlaylistName(playlistId, targetName)
-            for ((songId, path) in uploadedPaths) {
+            for ((songId, path) in changedDbPaths) {
                 songDao.updateMstreamFilepath(songId, path)
             }
             return MStreamSyncOutcome.Success(
@@ -465,6 +507,67 @@ class MStreamSyncManager(
         } catch (e: MStreamException) {
             return MStreamSyncOutcome.Failed(e.userMessage())
         }
+    }
+
+    /**
+     * Probe failures other than connectivity/auth are treated as "unknown" so
+     * servers that do not support HEAD still skip via the manifest fallback.
+     */
+    private suspend fun probeServerFile(
+        remote: MStreamRemote,
+        filepath: String,
+    ): MStreamRemoteFile? = try {
+        remote.probeAudio(filepath)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: MStreamException) {
+        if (e.kind == MStreamErrorKind.NETWORK || e.kind == MStreamErrorKind.UNAUTHORIZED) {
+            throw e
+        }
+        null
+    } catch (_: Exception) {
+        null
+    }
+
+    private enum class ServerFileState {
+        Present,
+        Missing,
+        SizeMismatch,
+        Unknown,
+    }
+
+    private fun normalizeServerPath(path: String): String =
+        path.trim().replace('\\', '/').replace(Regex("/+"), "/").trimStart('/')
+
+    /**
+     * Reuses the manifest's SHA-256 when the local file's size and mtime are
+     * unchanged, so syncing a multi-GB playlist does not re-read every track.
+     * Any local modification triggers a fresh hash and re-upload comparison.
+     */
+    private fun fingerprintFor(
+        file: File,
+        prior: MStreamSidecarSong?,
+    ): MStreamTrackFingerprint {
+        val size = file.length()
+        val modified = file.lastModified()
+        val priorHash = prior?.sha256
+        if (priorHash != null && prior?.fileSize == size && prior.fileModifiedAt == modified) {
+            return MStreamTrackFingerprint(size, priorHash, modified)
+        }
+        return MStreamTrackFingerprint(size, sha256(file), modified)
+    }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
     }
 
     private suspend fun resolveLibrary(
@@ -510,14 +613,22 @@ class MStreamSyncManager(
         config: MStreamConfig,
         name: String,
     ): MStreamSidecar? {
-        val folder = try {
-            val library = resolveLibrary(config, remote, null)
-            "$library/Ghostify/${playlistFolderName(name, name)}"
+        val library = try {
+            resolveLibrary(config, remote, null)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             return null
         }
+        return loadPlaylistSidecarAt(remote, library, playlistFolderName(name, name))
+    }
+
+    private suspend fun loadPlaylistSidecarAt(
+        remote: MStreamRemote,
+        library: String,
+        playlistFolder: String,
+    ): MStreamSidecar? {
+        val folder = "$library/Ghostify/$playlistFolder"
         val temp = try {
             createSidecarTempFile()
         } catch (_: Exception) {

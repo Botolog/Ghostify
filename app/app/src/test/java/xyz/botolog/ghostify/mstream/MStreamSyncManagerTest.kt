@@ -523,6 +523,88 @@ class MStreamSyncManagerTest {
         assertEquals("[00:01.00]line one", song.lyrics)
     }
 
+    @Test
+    fun secondSyncProbesServerAndSkipsMatchingTracksWithoutUploadingAudio() = runTest {
+        addPlaylist("p1", name = "Road")
+        val one = localFile("one.mp3")!!
+        addSong("s1", "p1", "One", file = one, position = 0)
+        manager.syncPlaylist("p1")
+        assertEquals(1, remote.uploaded.size)
+
+        remote.probeHandler = { path ->
+            MStreamRemoteFile(exists = true, size = 4L)
+        }
+        val second = manager.syncPlaylist("p1") as MStreamSyncOutcome.Success
+
+        assertEquals(0, second.uploadedTracks)
+        assertEquals(1, remote.uploaded.size)
+        assertEquals(listOf("Music/Ghostify/Road/one.mp3"), remote.probed)
+        val sidecarJson = remote.sidecarFiles["Music/Ghostify/Road/${MStreamPlaylistSidecar.FILE_NAME}"]!!
+        val sidecarSong = MStreamPlaylistSidecar.decode(sidecarJson)!!
+            .songs["Music/Ghostify/Road/one.mp3"]!!
+        assertEquals(4L, sidecarSong.fileSize)
+        assertNotNull(sidecarSong.sha256)
+        assertTrue(sidecarSong.sha256!!.length == 64)
+    }
+
+    @Test
+    fun syncReuploadsWhenServerReportsFileMissingOrDifferentSize() = runTest {
+        addPlaylist("p1", name = "Road")
+        addSong("s1", "p1", "One", file = localFile("one.mp3"))
+        manager.syncPlaylist("p1")
+        assertEquals(1, remote.uploaded.size)
+
+        remote.probeHandler = { path -> MStreamRemoteFile(exists = false) }
+        val missing = manager.syncPlaylist("p1") as MStreamSyncOutcome.Success
+        assertEquals(1, missing.uploadedTracks)
+        assertEquals(2, remote.uploaded.size)
+
+        remote.probeHandler = { path -> MStreamRemoteFile(exists = true, size = 999L) }
+        val wrongSize = manager.syncPlaylist("p1") as MStreamSyncOutcome.Success
+        assertEquals(1, wrongSize.uploadedTracks)
+        assertEquals(3, remote.uploaded.size)
+    }
+
+    @Test
+    fun syncReuploadsWhenLocalFileChangesEvenWithSameSize() = runTest {
+        addPlaylist("p1", name = "Road")
+        val one = localFile("one.mp3")!!
+        addSong("s1", "p1", "One", file = one)
+        manager.syncPlaylist("p1")
+        assertEquals(1, remote.uploaded.size)
+
+        val oldModified = one.lastModified()
+        one.writeBytes(byteArrayOf(9, 8, 7, 6))
+        one.setLastModified(oldModified + 2_000L)
+        remote.probeHandler = { path -> MStreamRemoteFile(exists = true, size = 4L) }
+        val outcome = manager.syncPlaylist("p1") as MStreamSyncOutcome.Success
+
+        assertEquals(1, outcome.uploadedTracks)
+        assertEquals(2, remote.uploaded.size)
+    }
+
+    @Test
+    fun syncNormalizesLeadingSlashServerPathWithoutReuploading() = runTest {
+        addPlaylist("p1", name = "Road")
+        addSong(
+            "s1",
+            "p1",
+            "One",
+            file = localFile("one.mp3"),
+            mstreamFilepath = "/Music/Ghostify/Road/one.mp3",
+        )
+
+        val outcome = manager.syncPlaylist("p1") as MStreamSyncOutcome.Success
+
+        assertEquals(0, outcome.uploadedTracks)
+        assertTrue(remote.uploaded.isEmpty())
+        assertEquals(
+            listOf("Road" to listOf("Music/Ghostify/Road/one.mp3")),
+            remote.saved,
+        )
+        assertEquals("Music/Ghostify/Road/one.mp3", songs["s1"]!!.mstreamFilepath)
+    }
+
     // ── deletePlaylist ───────────────────────────────────────────────
 
     @Test
@@ -961,6 +1043,8 @@ class MStreamSyncManagerTest {
         val sidecarFiles = HashMap<String, String>()
         val loaded = HashMap<String, List<MStreamPlaylistEntry>>()
         val serverPlaylists = ArrayList<String>()
+        val probed = ArrayList<String>()
+        var probeHandler: (String) -> MStreamRemoteFile? = { null }
 
         override suspend fun authenticate(): MStreamSession {
             authenticateCalls++
@@ -1003,6 +1087,11 @@ class MStreamSyncManagerTest {
                 return
             }
             uploaded += file.name to virtualDirectory
+        }
+
+        override suspend fun probeAudio(filepath: String): MStreamRemoteFile? {
+            probed += filepath
+            return probeHandler(filepath)
         }
 
         override suspend fun downloadAudio(filepath: String, destination: File) {
