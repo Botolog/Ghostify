@@ -106,6 +106,22 @@ class DownloadManagerTest {
         assertEquals(1, progress.downloaded)
     }
 
+    // ── Run-finished listeners (mStream post-download sync) ───────
+
+    @Test
+    fun `run-finished listeners receive playlist id and outcome and failures are isolated`() = runBlocking {
+        val repo = FakeRepo(listOf(song("s1")))
+        val runner = DownloadQueueRunner(repo, FractionThenSuccessDownloader(0.5f), concurrency = 1)
+        val manager = DownloadManager(repo, runner, CoroutineScope(Dispatchers.Default))
+        val events = ArrayList<Pair<String, RunOutcome>>()
+        manager.addOnRunFinishedListener { _, _ -> throw IllegalStateException("listener failure") }
+        manager.addOnRunFinishedListener { playlistId, outcome -> events += playlistId to outcome }
+
+        assertEquals(RunOutcome.COMPLETED, manager.runSynchronously("pl1"))
+
+        assertEquals(listOf("pl1" to RunOutcome.COMPLETED), events)
+    }
+
     // ── FractionCoalescer ─────────────────────────────────────────
 
     @Test

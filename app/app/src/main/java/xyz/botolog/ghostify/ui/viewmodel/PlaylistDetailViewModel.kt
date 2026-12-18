@@ -1,11 +1,14 @@
 package xyz.botolog.ghostify.ui.viewmodel
 
+import xyz.botolog.ghostify.data.model.PlaylistOrigin
 import xyz.botolog.ghostify.data.model.SongStatus as DataSongStatus
 import xyz.botolog.ghostify.data.repo.DeletePlaylistUseCase
 import xyz.botolog.ghostify.data.repo.PlaylistRepository
 import xyz.botolog.ghostify.data.repo.SongRepository
 import xyz.botolog.ghostify.download.DownloadManager
 import xyz.botolog.ghostify.download.DownloadRunState
+import xyz.botolog.ghostify.mstream.MStreamSyncController
+import xyz.botolog.ghostify.mstream.MStreamSyncOutcome
 import xyz.botolog.ghostify.player.PlayerController
 import xyz.botolog.ghostify.sync.SyncException
 import xyz.botolog.ghostify.sync.SyncUseCase
@@ -69,6 +72,7 @@ class PlaylistDetailViewModel(
     private val syncer: SyncUseCase,
     private val player: PlayerController,
     private val deletion: DeletePlaylistUseCase,
+    private val mstreamSync: MStreamSyncController? = null,
 ) : ContractViewModel(), PlaylistDetailContract {
 
     private val _state = MutableStateFlow(PlaylistDetailUiState(playlistId = playlistId))
@@ -225,12 +229,37 @@ class PlaylistDetailViewModel(
         launch {
             syncing.value = true
             try {
+                val playlist = repo.getPlaylist(playlistId)
+                if (playlist?.origin == PlaylistOrigin.MSTREAM) {
+                    val controller = mstreamSync
+                    if (controller == null) {
+                        error.value = "mStream is not configured."
+                    } else {
+                        val outcome = controller.syncPlaylist(playlistId)
+                        Timber.i("PlaylistDetailViewModel.sync: mStream outcome=%s", outcome::class.simpleName)
+                        when (outcome) {
+                            is MStreamSyncOutcome.Success -> error.value = null
+                            is MStreamSyncOutcome.Failed -> error.value = outcome.message
+                            MStreamSyncOutcome.Disabled -> error.value = "Enable mStream sync in Settings first."
+                        }
+                    }
+                    return@launch
+                }
                 val result = syncer.syncPlaylist(playlistId)
                 if (result.added > 0 || result.requeued > 0) {
                     downloads.downloadAll(playlistId)
                 }
                 error.value = null
                 sortRequests.trySend(_sortMode.value)
+                val controller = mstreamSync
+                if (controller != null) {
+                    val outcome = controller.syncPlaylist(playlistId)
+                    Timber.i("PlaylistDetailViewModel.sync: mStream outcome=%s", outcome::class.simpleName)
+                    if (outcome is MStreamSyncOutcome.Failed) {
+                        Timber.w("PlaylistDetailViewModel.sync: mStream sync failed: ${outcome.message}")
+                        error.value = outcome.message
+                    }
+                }
             } catch (e: SyncException) {
                 Timber.e(e, "PlaylistDetailViewModel.sync: FAILED")
                 error.value = e.message ?: SYNC_FAILED_ERROR
@@ -335,7 +364,10 @@ class PlaylistDetailViewModel(
 
     override fun reorderSong(songId: String, newPosition: Int) {
         Timber.i("PlaylistDetailViewModel.reorderSong: START $songId -> $newPosition")
-        launch { orderMutex.withLock { repo.reorderSong(songId, newPosition) } }
+        launch {
+            orderMutex.withLock { repo.reorderSong(songId, newPosition) }
+            syncMStreamAfterEdit()
+        }
     }
 
     override fun deleteSong(trackId: String) {
@@ -344,13 +376,33 @@ class PlaylistDetailViewModel(
             val song = songRepo.getSong(trackId) ?: return@launch
             songRepo.delete(song)
             repo.refreshTrackCount(playlistId)
+            syncMStreamAfterEdit()
+        }
+    }
+
+    /** Pushes local playlist edits to mStream when sync is wired and enabled. */
+    private suspend fun syncMStreamAfterEdit() {
+        val controller = mstreamSync ?: return
+        when (val outcome = controller.syncPlaylist(playlistId)) {
+            is MStreamSyncOutcome.Failed ->
+                Timber.w("PlaylistDetailViewModel: mStream edit sync failed: ${outcome.message}")
+            is MStreamSyncOutcome.Success -> Unit
+            MStreamSyncOutcome.Disabled -> Unit
         }
     }
 
     override fun deletePlaylist() {
         Timber.i("PlaylistDetailViewModel.deletePlaylist: START $playlistId")
         launch {
+            val playlist = repo.getPlaylist(playlistId)
+            val serverName = playlist?.mstreamPlaylistName?.takeIf { it.isNotBlank() }
+                ?: playlist?.spotifyId?.takeIf {
+                    playlist.origin == PlaylistOrigin.MSTREAM && it.isNotBlank()
+                }
             deletion.delete(playlistId)
+            if (serverName != null) {
+                mstreamSync?.deletePlaylistInBackground(serverName)
+            }
             _deleted.emit(Unit)
         }
     }
@@ -360,6 +412,7 @@ class PlaylistDetailViewModel(
         launch {
             val playlist = repo.getPlaylist(playlistId) ?: return@launch
             repo.updatePlaylist(playlist.copy(name = newName))
+            syncMStreamAfterEdit()
         }
     }
 

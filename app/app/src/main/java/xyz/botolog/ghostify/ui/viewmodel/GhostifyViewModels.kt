@@ -6,6 +6,9 @@ import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.data.repo.SongRepository
 import xyz.botolog.ghostify.download.DownloadManager
 import xyz.botolog.ghostify.file.MusicStore
+import xyz.botolog.ghostify.mstream.InMemoryMStreamCredentialStore
+import xyz.botolog.ghostify.mstream.MStreamCredentialStore
+import xyz.botolog.ghostify.mstream.MStreamSyncController
 import xyz.botolog.ghostify.player.PlayerController
 import xyz.botolog.ghostify.python.PlaylistMetadataBridge
 import xyz.botolog.ghostify.python.PythonDiagnosticsBridge
@@ -53,9 +56,17 @@ class GhostifyViewModels(
     private val diagnostics: PythonDiagnosticsBridge = PythonDiagnosticsBridge(),
     private val updateDownloads: xyz.botolog.ghostify.update.UpdateDownloadManager = xyz.botolog.ghostify.update.UpdateDownloadManager(),
     private val newId: () -> String = { UUID.randomUUID().toString() },
+    private val mstreamCredentials: MStreamCredentialStore = InMemoryMStreamCredentialStore(),
+    private val mstreamSync: MStreamSyncController? = null,
 ) {
 
-    private val library = LibraryViewModel(repo, downloads, deletePlaylist)
+    private val library = LibraryViewModel(
+        repo = repo,
+        downloads = downloads,
+        deletion = deletePlaylist,
+        settings = settings,
+        mstreamSync = mstreamSync,
+    )
 
     private val addPlaylist = AddPlaylistViewModel(
         validator = { PlaylistUrlValidator.validate(it) },
@@ -77,6 +88,8 @@ class GhostifyViewModels(
         musicStore = musicStore,
         diagnostics = diagnostics,
         updateDownloads = updateDownloads,
+        mstreamCredentials = mstreamCredentials,
+        mstreamSync = mstreamSync,
     )
 
     private val searchVm = SearchViewModel(
@@ -146,6 +159,7 @@ class GhostifyViewModels(
                 syncer = syncer,
                 player = player,
                 deletion = deletePlaylist,
+                mstreamSync = mstreamSync,
             )
         }
     }

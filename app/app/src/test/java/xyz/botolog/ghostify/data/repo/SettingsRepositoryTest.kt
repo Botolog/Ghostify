@@ -265,4 +265,132 @@ class SettingsRepositoryTest {
 
         coVerify(exactly = 1) { settingDao.upsert(clamped) }
     }
+
+    // ── mStream server sync ───────────────────────────────────────────
+
+    @Test
+    fun mStreamSettingKeysAreStable() {
+        assertEquals("mstream_server_url", SettingsRepository.KEY_MSTREAM_URL)
+        assertEquals("mstream_username", SettingsRepository.KEY_MSTREAM_USERNAME)
+        assertEquals("mstream_sync_enabled", SettingsRepository.KEY_MSTREAM_ENABLED)
+        assertEquals("mstream_library", SettingsRepository.KEY_MSTREAM_LIBRARY)
+    }
+
+    @Test
+    fun observeMStreamUrl_defaultsToBlankWhenMissing() = runTest {
+        every { settingDao.observeValue(SettingsRepository.KEY_MSTREAM_URL) } returns flowOf(null)
+
+        assertEquals("", repository.observeMStreamUrl().first())
+    }
+
+    @Test
+    fun observeMStreamUrl_readsStoredValue() = runTest {
+        every {
+            settingDao.observeValue(SettingsRepository.KEY_MSTREAM_URL)
+        } returns flowOf("https://music.example.com")
+
+        assertEquals("https://music.example.com", repository.observeMStreamUrl().first())
+    }
+
+    @Test
+    fun setMStreamUrl_trimsAndPersists() = runTest {
+        val expected = SettingEntity(SettingsRepository.KEY_MSTREAM_URL, "https://music.example.com")
+        coEvery { settingDao.upsert(expected) } returns Unit
+
+        repository.setMStreamUrl("  https://music.example.com  ")
+
+        coVerify(exactly = 1) { settingDao.upsert(expected) }
+    }
+
+    @Test
+    fun getMStreamUrl_returnsStoredOrBlank() = runTest {
+        coEvery { settingDao.getValue(SettingsRepository.KEY_MSTREAM_URL) } returns null
+        assertEquals("", repository.getMStreamUrl())
+
+        coEvery { settingDao.getValue(SettingsRepository.KEY_MSTREAM_URL) } returns "https://m.example.com"
+        assertEquals("https://m.example.com", repository.getMStreamUrl())
+    }
+
+    @Test
+    fun observeMStreamUsername_readsStoredValue() = runTest {
+        every { settingDao.observeValue(SettingsRepository.KEY_MSTREAM_USERNAME) } returns flowOf("alice")
+
+        assertEquals("alice", repository.observeMStreamUsername().first())
+    }
+
+    @Test
+    fun setMStreamUsername_trimsAndPersists() = runTest {
+        val expected = SettingEntity(SettingsRepository.KEY_MSTREAM_USERNAME, "alice")
+        coEvery { settingDao.upsert(expected) } returns Unit
+
+        repository.setMStreamUsername("  alice  ")
+
+        coVerify(exactly = 1) { settingDao.upsert(expected) }
+    }
+
+    @Test
+    fun getMStreamUsername_returnsStoredOrBlank() = runTest {
+        coEvery { settingDao.getValue(SettingsRepository.KEY_MSTREAM_USERNAME) } returns null
+        assertEquals("", repository.getMStreamUsername())
+
+        coEvery { settingDao.getValue(SettingsRepository.KEY_MSTREAM_USERNAME) } returns "alice"
+        assertEquals("alice", repository.getMStreamUsername())
+    }
+
+    @Test
+    fun observeMStreamEnabled_defaultsToFalseAndReadsStoredTrue() = runTest {
+        every { settingDao.observeValue(SettingsRepository.KEY_MSTREAM_ENABLED) } returns flowOf(null)
+        assertFalse(repository.observeMStreamEnabled().first())
+
+        every { settingDao.observeValue(SettingsRepository.KEY_MSTREAM_ENABLED) } returns flowOf("true")
+        assertTrue(repository.observeMStreamEnabled().first())
+
+        every { settingDao.observeValue(SettingsRepository.KEY_MSTREAM_ENABLED) } returns flowOf("garbage")
+        assertFalse(repository.observeMStreamEnabled().first())
+    }
+
+    @Test
+    fun getMStreamEnabled_readsStoredValue() = runTest {
+        coEvery { settingDao.getValue(SettingsRepository.KEY_MSTREAM_ENABLED) } returns null
+        assertFalse(repository.getMStreamEnabled())
+
+        coEvery { settingDao.getValue(SettingsRepository.KEY_MSTREAM_ENABLED) } returns "true"
+        assertTrue(repository.getMStreamEnabled())
+    }
+
+    @Test
+    fun setMStreamEnabled_persistsBooleanString() = runTest {
+        val expected = SettingEntity(SettingsRepository.KEY_MSTREAM_ENABLED, "true")
+        coEvery { settingDao.upsert(expected) } returns Unit
+
+        repository.setMStreamEnabled(true)
+
+        coVerify(exactly = 1) { settingDao.upsert(expected) }
+    }
+
+    @Test
+    fun observeMStreamLibrary_readsStoredValue() = runTest {
+        every { settingDao.observeValue(SettingsRepository.KEY_MSTREAM_LIBRARY) } returns flowOf("Music")
+
+        assertEquals("Music", repository.observeMStreamLibrary().first())
+    }
+
+    @Test
+    fun setMStreamLibrary_trimsAndPersists() = runTest {
+        val expected = SettingEntity(SettingsRepository.KEY_MSTREAM_LIBRARY, "Music")
+        coEvery { settingDao.upsert(expected) } returns Unit
+
+        repository.setMStreamLibrary("  Music  ")
+
+        coVerify(exactly = 1) { settingDao.upsert(expected) }
+    }
+
+    @Test
+    fun getMStreamLibrary_returnsStoredOrBlank() = runTest {
+        coEvery { settingDao.getValue(SettingsRepository.KEY_MSTREAM_LIBRARY) } returns null
+        assertEquals("", repository.getMStreamLibrary())
+
+        coEvery { settingDao.getValue(SettingsRepository.KEY_MSTREAM_LIBRARY) } returns "Music"
+        assertEquals("Music", repository.getMStreamLibrary())
+    }
 }

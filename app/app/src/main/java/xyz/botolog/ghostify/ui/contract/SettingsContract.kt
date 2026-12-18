@@ -1,5 +1,6 @@
 package xyz.botolog.ghostify.ui.contract
 
+import xyz.botolog.ghostify.mstream.MStreamServerPlaylistInfo
 import xyz.botolog.ghostify.python.PythonLibraryInfo
 import xyz.botolog.ghostify.ui.model.Bitrate
 import xyz.botolog.ghostify.ui.model.CacheStats
@@ -160,6 +161,41 @@ interface SettingsContract {
     /** Dismisses the diagnostics sheet. */
     fun dismissPythonLibraries()
 
+    // ── mStream server sync ───────────────────────────────────────────
+
+    /** Persists the mStream server base URL (must be HTTPS). */
+    fun setMStreamUrl(value: String)
+
+    /** Persists the mStream account username. */
+    fun setMStreamUsername(value: String)
+
+    /** Persists the mStream account password in the encrypted credential store. */
+    fun setMStreamCredential(value: String)
+
+    /** Enables or disables syncing local playlists to mStream. */
+    fun setMStreamEnabled(enabled: Boolean)
+
+    /** Selects which mStream library (vpath) receives uploads. */
+    fun setMStreamLibrary(name: String)
+
+    /** Tests the mStream connection and loads the available libraries. */
+    fun testMStreamConnection()
+
+    /** Validates and saves a complete mStream account, then loads its playlists. */
+    fun authenticateMStream(baseUrl: String, username: String, credential: String)
+
+    /** Forgets the saved mStream password and disables sync. */
+    fun logoutMStream()
+
+    /** Uploads local audio and pushes every eligible playlist to mStream. */
+    fun syncMStreamNow()
+
+    /** Loads server playlists for the restore list. */
+    fun loadMStreamServerPlaylists()
+
+    /** Restores a playlist from mStream and downloads missing audio. */
+    fun restoreMStreamPlaylist(name: String)
+
     /**
      * Immutable UI state for the Settings screen.
      *
@@ -210,5 +246,20 @@ interface SettingsContract {
         val pythonVersion: String? = null,
         val pythonImplementation: String? = null,
         val includePreReleaseUpdates: Boolean = false,
+        val mstreamServerUrl: String = "",
+        val mstreamUsername: String = "",
+        val mstreamHasCredential: Boolean = false,
+        val mstreamEnabled: Boolean = false,
+        val mstreamLibraries: List<String> = emptyList(),
+        val mstreamSelectedLibrary: String = "",
+        val mstreamTesting: Boolean = false,
+        val mstreamTestMessage: String? = null,
+        val mstreamTestSuccess: Boolean = false,
+        val mstreamSyncing: Boolean = false,
+        val mstreamSyncMessage: String? = null,
+        val mstreamServerPlaylists: List<MStreamServerPlaylistInfo> = emptyList(),
+        val mstreamLoadingPlaylists: Boolean = false,
+        val mstreamRestoringPlaylist: String? = null,
+        val mstreamRestoreMessage: String? = null,
     )
 }

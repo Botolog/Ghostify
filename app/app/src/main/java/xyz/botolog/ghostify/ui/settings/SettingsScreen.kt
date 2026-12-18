@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -40,6 +41,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Slider
@@ -59,6 +61,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -103,6 +107,19 @@ object SettingsTestTags {
     const val PYTHON_LIBRARIES_LOADING = "setting_python_libraries_loading"
     const val PYTHON_LIBRARIES_ERROR = "setting_python_libraries_error"
     const val PYTHON_LIBRARIES_EMPTY = "setting_python_libraries_empty"
+    const val MSTREAM_SERVER_URL = "setting_mstream_server_url"
+    const val MSTREAM_USERNAME = "setting_mstream_username"
+    const val MSTREAM_CREDENTIAL = "setting_mstream_credential"
+    const val MSTREAM_ENABLED = "setting_mstream_enabled"
+    const val MSTREAM_TEST = "setting_mstream_test"
+    const val MSTREAM_AUTH = "setting_mstream_auth"
+    const val MSTREAM_LOGOUT = "setting_mstream_logout"
+    const val MSTREAM_AUTH_DIALOG = "setting_mstream_auth_dialog"
+    const val MSTREAM_TEST_STATUS = "setting_mstream_test_status"
+    const val MSTREAM_SYNC_NOW = "setting_mstream_sync_now"
+    const val MSTREAM_SYNC_STATUS = "setting_mstream_sync_status"
+    const val MSTREAM_REFRESH_PLAYLISTS = "setting_mstream_refresh_playlists"
+    const val MSTREAM_RESTORE_STATUS = "setting_mstream_restore_status"
 
     /**
      * Returns the test tag for a specific bitrate option.
@@ -113,6 +130,12 @@ object SettingsTestTags {
 
     /** Returns the test tag for a single reported Python library row. */
     fun pythonLibraryRow(name: String) = "setting_python_library_$name"
+
+    /** Returns the test tag for an mStream library (vpath) selection chip. */
+    fun mstreamLibraryOption(name: String) = "setting_mstream_library_$name"
+
+    /** Returns the test tag for an mStream server playlist's restore button. */
+    fun mstreamRestorePlaylist(name: String) = "setting_mstream_restore_$name"
 
     /**
      * Returns the test tag for a specific full-player layout option.
@@ -320,6 +343,10 @@ private fun SettingsContent(
 
         SectionHeader("Playback")
         LoopPlaylistsSetting(state = state, contract = contract)
+        Spacer(modifier = Modifier.height(SECTION_SPACING_LARGE))
+
+        SectionHeader("mStream Server")
+        MStreamSetting(state = state, contract = contract)
         Spacer(modifier = Modifier.height(SECTION_SPACING_LARGE))
 
         SectionHeader("UI")
@@ -1042,6 +1069,333 @@ private fun UpdateSetting(state: SettingsUiState, contract: SettingsContract) {
             }
         }
     }
+}
+
+/**
+ * mStream account, sync, and restore section.
+ *
+ * Server credentials live in a dialog. The section itself shows an
+ * Authenticate button until a saved credential exists, then shows the account
+ * and a confirmed Logout action.
+ */
+@Composable
+private fun MStreamSetting(state: SettingsUiState, contract: SettingsContract) {
+    var showAuthDialog by remember { mutableStateOf(false) }
+    var showLogoutDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.mstreamHasCredential) {
+        if (state.mstreamHasCredential) showAuthDialog = false
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text("mStream", style = MaterialTheme.typography.bodyLarge)
+        Text(
+            "Uploads downloaded audio to Ghostify/<playlist> and pushes playlist entries. The server URL must use HTTPS.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+
+        if (state.mstreamHasCredential) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = INNER_SPACING),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Authenticated as ${state.mstreamUsername}",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = state.mstreamServerUrl,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { showLogoutDialog = true },
+                    modifier = Modifier.testTag(SettingsTestTags.MSTREAM_LOGOUT),
+                ) {
+                    Text("Logout")
+                }
+            }
+        } else {
+            OutlinedButton(
+                onClick = { showAuthDialog = true },
+                modifier = Modifier
+                    .padding(top = INNER_SPACING)
+                    .testTag(SettingsTestTags.MSTREAM_AUTH),
+            ) {
+                Text("Authenticate")
+            }
+        }
+
+        state.mstreamTestMessage?.let { message ->
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (state.mstreamTestSuccess) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .testTag(SettingsTestTags.MSTREAM_TEST_STATUS),
+            )
+        }
+
+        if (state.mstreamHasCredential) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = INNER_SPACING),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Enable sync", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "Sync playlists to mStream when they are re-synced or when you tap Sync now.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = state.mstreamEnabled,
+                    onCheckedChange = contract::setMStreamEnabled,
+                    modifier = Modifier.testTag(SettingsTestTags.MSTREAM_ENABLED),
+                )
+            }
+            if (state.mstreamLibraries.isNotEmpty()) {
+                Text(
+                    "Library",
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(top = INNER_SPACING),
+                )
+                Column {
+                    state.mstreamLibraries.forEach { library ->
+                        FilterChip(
+                            selected = state.mstreamSelectedLibrary == library,
+                            onClick = { contract.setMStreamLibrary(library) },
+                            label = { Text(library) },
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .testTag(SettingsTestTags.mstreamLibraryOption(library)),
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = INNER_SPACING),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = contract::syncMStreamNow,
+                    enabled = !state.mstreamSyncing,
+                    modifier = Modifier.testTag(SettingsTestTags.MSTREAM_SYNC_NOW),
+                ) {
+                    if (state.mstreamSyncing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp))
+                    } else {
+                        Text("Sync now")
+                    }
+                }
+            }
+            state.mstreamSyncMessage?.let { message ->
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .testTag(SettingsTestTags.MSTREAM_SYNC_STATUS),
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = INNER_SPACING),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Restore from server", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "Bring back playlists deleted from this phone and download missing audio.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(modifier = Modifier.width(INNER_SPACING))
+                OutlinedButton(
+                    onClick = contract::loadMStreamServerPlaylists,
+                    enabled = !state.mstreamLoadingPlaylists,
+                    modifier = Modifier.testTag(SettingsTestTags.MSTREAM_REFRESH_PLAYLISTS),
+                ) {
+                    if (state.mstreamLoadingPlaylists) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp))
+                    } else {
+                        Text("Load")
+                    }
+                }
+            }
+            if (state.mstreamServerPlaylists.isNotEmpty()) {
+                Column(modifier = Modifier.padding(top = 4.dp)) {
+                    state.mstreamServerPlaylists.forEach { playlist ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = playlist.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = { contract.restoreMStreamPlaylist(playlist.name) },
+                                enabled = state.mstreamRestoringPlaylist == null,
+                                modifier = Modifier.testTag(
+                                    SettingsTestTags.mstreamRestorePlaylist(playlist.name),
+                                ),
+                            ) {
+                                if (state.mstreamRestoringPlaylist == playlist.name) {
+                                    CircularProgressIndicator(modifier = Modifier.size(14.dp))
+                                } else {
+                                    Text(if (playlist.alreadyInLibrary) "Download missing" else "Restore")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            state.mstreamRestoreMessage?.let { message ->
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .testTag(SettingsTestTags.MSTREAM_RESTORE_STATUS),
+                )
+            }
+        }
+    }
+
+    if (showAuthDialog) {
+        MStreamAuthDialog(
+            state = state,
+            contract = contract,
+            onDismiss = { if (!state.mstreamTesting) showAuthDialog = false },
+        )
+    }
+    if (showLogoutDialog) {
+        AlertDialog(
+            onDismissRequest = { showLogoutDialog = false },
+            title = { Text("Log out of mStream?") },
+            text = { Text("This removes the saved server password and disables playlist sync.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showLogoutDialog = false
+                        contract.logoutMStream()
+                    },
+                ) {
+                    Text("Log out")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogoutDialog = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun MStreamAuthDialog(
+    state: SettingsUiState,
+    contract: SettingsContract,
+    onDismiss: () -> Unit,
+) {
+    var serverUrl by remember(state.mstreamServerUrl) { mutableStateOf(state.mstreamServerUrl) }
+    var username by remember(state.mstreamUsername) { mutableStateOf(state.mstreamUsername) }
+    var credential by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Authenticate mStream") },
+        text = {
+            Column(modifier = Modifier.testTag(SettingsTestTags.MSTREAM_AUTH_DIALOG)) {
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("Server URL (HTTPS)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(SettingsTestTags.MSTREAM_SERVER_URL),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = INNER_SPACING)
+                        .testTag(SettingsTestTags.MSTREAM_USERNAME),
+                )
+                OutlinedTextField(
+                    value = credential,
+                    onValueChange = { credential = it },
+                    label = { Text("Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = INNER_SPACING)
+                        .testTag(SettingsTestTags.MSTREAM_CREDENTIAL),
+                )
+                if (!state.mstreamTestSuccess) {
+                    state.mstreamTestMessage?.let { message ->
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = INNER_SPACING),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { contract.authenticateMStream(serverUrl, username, credential) },
+                enabled = !state.mstreamTesting &&
+                    serverUrl.isNotBlank() &&
+                    username.isNotBlank() &&
+                    credential.isNotBlank(),
+            ) {
+                if (state.mstreamTesting) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp))
+                } else {
+                    Text("Save")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !state.mstreamTesting) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 /**

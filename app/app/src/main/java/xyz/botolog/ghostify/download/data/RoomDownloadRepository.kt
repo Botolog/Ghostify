@@ -203,6 +203,8 @@ class RoomDownloadRepository(
         durationMs = durationMs.toLong(),
         coverUrl = coverUrl,
         coverArtLocalPath = coverArtLocalPath,
+        bitrate = bitrate,
+        mstreamFilepath = mstreamFilepath,
     )
 
     internal fun SongEntity.toRecord(): SongRecord = SongRecord(
@@ -220,6 +222,8 @@ class RoomDownloadRepository(
         durationMs = durationMs.toLong(),
         coverUrl = coverUrl,
         coverArtLocalPath = coverArtLocalPath,
+        bitrate = bitrate,
+        mstreamFilepath = mstreamFilepath,
     )
 }
 

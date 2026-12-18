@@ -314,5 +314,6 @@ class PlaylistRepository(
         when (playlist.origin) {
             PlaylistOrigin.SPOTIFY -> playlistDao.getBySpotifyId(playlist.spotifyId)
             PlaylistOrigin.YOUTUBE -> playlistDao.getByYtPlaylistId(playlist.spotifyId)
+            PlaylistOrigin.MSTREAM -> playlistDao.getByMstreamPlaylistId(playlist.spotifyId)
         }
 }

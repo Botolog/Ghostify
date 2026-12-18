@@ -65,6 +65,18 @@ interface PlaylistDao {
     @Query("SELECT * FROM playlists WHERE spotify_id = :ytPlaylistId AND origin = 'YOUTUBE'")
     suspend fun getByYtPlaylistId(ytPlaylistId: String): PlaylistEntity?
 
+    /** Looks up a playlist linked to an mStream server playlist name. */
+    @Query("SELECT * FROM playlists WHERE mstream_playlist_name = :name LIMIT 1")
+    suspend fun getByMstreamPlaylistName(name: String): PlaylistEntity?
+
+    /** Looks up a restored mStream-origin playlist by its server playlist name. */
+    @Query("SELECT * FROM playlists WHERE spotify_id = :name AND origin = 'MSTREAM'")
+    suspend fun getByMstreamPlaylistId(name: String): PlaylistEntity?
+
+    /** Records the linked mStream server playlist name for a local playlist. */
+    @Query("UPDATE playlists SET mstream_playlist_name = :name WHERE id = :id")
+    suspend fun setMstreamPlaylistName(id: String, name: String?)
+
     // ── Write ─────────────────────────────────────────────────────────
 
     /**

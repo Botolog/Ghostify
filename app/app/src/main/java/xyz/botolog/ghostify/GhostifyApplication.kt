@@ -26,6 +26,7 @@ import xyz.botolog.ghostify.logging.FileLoggingTree
 import xyz.botolog.ghostify.player.PlayerController
 import xyz.botolog.ghostify.player.PlayerStatePersistence
 import xyz.botolog.ghostify.python.FfmpegLocator
+import xyz.botolog.ghostify.python.JsRuntimeLocator
 import xyz.botolog.ghostify.python.PlaylistMetadataBridge
 import xyz.botolog.ghostify.python.PythonDiagnosticsBridge
 import xyz.botolog.ghostify.recovery.KilledProcessRecovery
@@ -37,6 +38,7 @@ import xyz.botolog.ghostify.ui.viewmodel.GhostifyViewModels
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import timber.log.Timber
 
 /**
@@ -129,9 +131,26 @@ class GhostifyApplication : Application(), ImageLoaderFactory {
             Python.getInstance()
                 .getModule(MODULE_GHOSTIFY_DL)
                 .callAttr(FN_PREPEND_PATH, ffmpegDir)
-            Log.i(TAG, "Python + ffmpeg ready")
+            configureJsRuntime()
+            Log.i(TAG, "Python + ffmpeg + QuickJS ready")
         } catch (t: Throwable) {
             Log.e(TAG, "Python runtime failed to start; running in degraded mode.", t)
+        }
+    }
+
+    /**
+     * Hands yt-dlp the bundled QuickJS runtime. Kept separate from the core
+     * Python/ffmpeg boot so a missing/unsupported ABI only degrades YouTube
+     * downloads instead of disabling Python entirely.
+     */
+    private fun configureJsRuntime() {
+        try {
+            val qjs = JsRuntimeLocator.ensureExecutable(this)
+            Python.getInstance()
+                .getModule(MODULE_GHOSTIFY_DL)
+                .callAttr(FN_CONFIGURE_JS_RUNTIME, qjs.absolutePath)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Bundled QuickJS runtime unavailable; some YouTube downloads may fail", t)
         }
     }
 
@@ -139,6 +158,7 @@ class GhostifyApplication : Application(), ImageLoaderFactory {
         const val TAG = "GhostifyApp"
         private const val MODULE_GHOSTIFY_DL = "ghostify_dl"
         private const val FN_PREPEND_PATH = "prepend_path"
+        private const val FN_CONFIGURE_JS_RUNTIME = "configure_js_runtime"
     }
 }
 
@@ -208,7 +228,46 @@ class GhostifyContainer(private val context: Application) {
     val downloadManager: DownloadManager by lazy {
         xyz.botolog.ghostify.download.DownloadProvider.get(context).also {
             it.setMusicStore(musicStore)
-        }.manager()
+        }.manager().also { manager ->
+            manager.addOnRunFinishedListener { playlistId, outcome ->
+                if (outcome == xyz.botolog.ghostify.download.RunOutcome.COMPLETED) {
+                    mstreamSyncScope.launch {
+                        try {
+                            val playlist = database.playlistDao().getById(playlistId)
+                            if (playlist != null &&
+                                playlist.origin != xyz.botolog.ghostify.data.model.PlaylistOrigin.MSTREAM
+                            ) {
+                                mstreamSyncManager.syncPlaylist(playlistId)
+                            }
+                        } catch (e: Exception) {
+                            Timber.w(e, "GhostifyApplication: post-download mStream sync FAILED")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Background scope for best-effort post-download mStream sync. */
+    private val mstreamSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // --- mStream server sync -------------------------------------------------
+
+    /** Encrypted storage for the mStream account secret (Android Keystore). */
+    val mstreamCredentialStore: xyz.botolog.ghostify.mstream.MStreamCredentialStore by lazy {
+        xyz.botolog.ghostify.mstream.AndroidMStreamCredentialStore(context)
+    }
+
+    /** Coordinates playlist upload/sync and server restore with mStream. */
+    val mstreamSyncManager: xyz.botolog.ghostify.mstream.MStreamSyncManager by lazy {
+        xyz.botolog.ghostify.mstream.MStreamSyncManager(
+            settings = settingsRepository,
+            credentialStore = mstreamCredentialStore,
+            playlistDao = database.playlistDao(),
+            songDao = database.songDao(),
+            transactions = database.transactionRunner(),
+            musicStore = musicStore,
+        )
     }
 
     // --- sync ---------------------------------------------------------------
@@ -280,6 +339,8 @@ class GhostifyContainer(private val context: Application) {
             deletePlaylist = deletePlaylist,
             diagnostics = pythonDiagnosticsBridge,
             updateDownloads = updateDownloadManager,
+            mstreamCredentials = mstreamCredentialStore,
+            mstreamSync = mstreamSyncManager,
         )
 
     /** Tears down activity-scoped ViewModels when the activity is destroyed. */

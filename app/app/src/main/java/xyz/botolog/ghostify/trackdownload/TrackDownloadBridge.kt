@@ -160,9 +160,9 @@ class TrackDownloadBridge(
      * Invokes the Python `download` function with the given parameters.
      * Returns the raw [PyObject] result dict.
      *
-     * The top-level [meta] map of primitives (String / Double / List / null)
-     * converts natively through Chaquopy, like the scalar arguments already
-     * passed here; `null` arrives in Python as `None`.
+     * The top-level [meta] map is passed as a Java Map proxy (Chaquopy does
+     * not convert Java Map/List containers into Python dict/list); the Python
+     * side unwraps the map and its artists list. `null` arrives as `None`.
      *
      * The downloader handle is released by [withDownloader] once the call returns,
      * whether it succeeded or threw.

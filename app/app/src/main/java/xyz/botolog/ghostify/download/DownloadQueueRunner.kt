@@ -252,7 +252,7 @@ class DownloadQueueRunner(
             onProgress(progress.snapshot(DownloadRunState.RUNNING))
 
             val result = downloadTrackOrCatch(current, onSongProgress)
-            applyTrackResult(song.id, result)
+            applyTrackResult(song, result)
             progress.applyResult(song.id, result)
             onProgress(progress.snapshot(DownloadRunState.RUNNING))
         }
@@ -275,7 +275,8 @@ class DownloadQueueRunner(
         )
     }
 
-    private suspend fun applyTrackResult(songId: String, result: TrackDownloadResult) {
+    private suspend fun applyTrackResult(song: SongRecord, result: TrackDownloadResult) {
+        val songId = song.id
         when {
             result.error is DownloadError.Canceled -> {
                 repo.setStatus(songId, DownloadStatus.CANCELED, error = result.error.message)
@@ -283,8 +284,10 @@ class DownloadQueueRunner(
             }
             result.isSuccess -> {
                 repo.setStatus(songId, DownloadStatus.DOWNLOADED, filePath = result.filePath, lyrics = result.lyrics)
-                repo.updateYoutubeMeta(songId, result.ytUrl, result.ytName, result.ytChannel)
-                val bitrateInt = result.bitrate?.trimEnd('k')?.toIntOrNull()
+                if (result.ytUrl != null || result.ytName != null || result.ytChannel != null) {
+                    repo.updateYoutubeMeta(songId, result.ytUrl, result.ytName, result.ytChannel)
+                }
+                val bitrateInt = result.bitrate?.trimEnd('k')?.toIntOrNull() ?: song.bitrate
                 repo.updateDownloadMeta(songId, bitrateInt, result.fileSize, System.currentTimeMillis())
                 result.filePath?.let { path ->
                     artworkPersistence?.let { persistence ->

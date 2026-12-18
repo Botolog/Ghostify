@@ -186,6 +186,7 @@ class AddPlaylistViewModel(
     private suspend fun checkForDuplicate(playlistId: String): Boolean = when (fetchedOrigin) {
         PlaylistOrigin.SPOTIFY -> repo.getBySpotifyId(playlistId) != null
         PlaylistOrigin.YOUTUBE -> repo.getByYtPlaylistId(playlistId) != null
+        PlaylistOrigin.MSTREAM -> false
     }
 
     /**
