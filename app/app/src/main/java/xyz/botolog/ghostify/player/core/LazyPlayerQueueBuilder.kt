@@ -47,10 +47,19 @@ class LazyPlayerQueueBuilder(
             return QueueBuildResult.NothingToPlay
         }
 
+        return toResult(startSongId)
+    }
+
+    /** Builds a [QueueBuildResult] snapshot from all items loaded so far. */
+    fun toResult(startSongId: String? = null): QueueBuildResult {
+        if (allItems.isEmpty()) return QueueBuildResult.NothingToPlay
         val startIndex = resolveStartIndex(startSongId)
-        Timber.i("LazyPlayerQueueBuilder.buildInitial: ${allItems.size} playable, startIndex=$startIndex")
+        Timber.i("LazyPlayerQueueBuilder.toResult: ${allItems.size} playable, startIndex=$startIndex")
         return QueueBuildResult.Ready(items = allItems.toList(), startIndex = startIndex, startSongId = startSongId)
     }
+
+    /** Returns the index of [songId] among loaded playable items, or -1 when not loaded yet. */
+    fun indexOfSongId(songId: String): Int = allItems.indexOfFirst { it.songId == songId }
 
     /**
      * Loads the next batch of songs and returns new queue items to append.

@@ -241,27 +241,45 @@ class PlayerController private constructor(
         currentPlaylistId = playlistId
         val generation = ++queueGeneration
         backfillJob?.cancel()
+        backfillJob = null
         scope.launch(Dispatchers.IO) {
             val lazyBuilder = LazyPlayerQueueBuilder()
-            when (val result = lazyBuilder.buildInitial(initialBatch, startSongId)) {
-                is QueueBuildResult.NothingToPlay -> {
-                    // Initial batch had nothing — try loading more
-                    val nextBatch = loadMore(initialBatch.size)
-                    if (nextBatch.isNullOrEmpty()) {
-                        handleNothingToPlay(generation)
-                        return@launch
-                    }
-                    when (val retry = lazyBuilder.buildInitial(nextBatch, startSongId)) {
-                        is QueueBuildResult.NothingToPlay -> handleNothingToPlay(generation)
-                        is QueueBuildResult.Ready -> {
-                            handleQueueReady(retry, generation)
-                            launchBackfill(lazyBuilder, retry.items.size + initialBatch.size, loadMore, generation)
-                        }
-                    }
+            lazyBuilder.buildInitial(initialBatch, startSongId)
+            var offset = initialBatch.size
+            var exhausted = false
+
+            // The initial page may not contain the tapped song (e.g. a 1370-track playlist
+            // and a song at position 212). Keep loading pages until it is found rather than
+            // silently falling back to the first track. Also keep going when the first page
+            // had no playable files but later pages might.
+            while (
+                generation == queueGeneration &&
+                !exhausted &&
+                (lazyBuilder.totalItems == 0 ||
+                    (startSongId != null && lazyBuilder.indexOfSongId(startSongId) < 0))
+            ) {
+                val batch = loadMore(offset)
+                if (batch == null || batch.isEmpty()) {
+                    exhausted = true
+                    break
                 }
+                lazyBuilder.loadMore(batch)
+                offset += batch.size
+                if (batch.size < LazyPlayerQueueBuilder.INITIAL_BATCH_SIZE) {
+                    exhausted = true
+                }
+            }
+            if (generation != queueGeneration) {
+                Timber.i("playPlaylistLazy: queue replaced while locating start song, discarding")
+                return@launch
+            }
+            when (val result = lazyBuilder.toResult(startSongId)) {
+                is QueueBuildResult.NothingToPlay -> handleNothingToPlay(generation)
                 is QueueBuildResult.Ready -> {
-                    handleQueueReady(result, generation)
-                    launchBackfill(lazyBuilder, initialBatch.size, loadMore, generation)
+                    handleQueueReady(result, generation, rotateToClickedSong = false)
+                    if (!exhausted) {
+                        launchBackfill(lazyBuilder, offset, loadMore, generation)
+                    }
                 }
             }
         }
@@ -359,6 +377,7 @@ class PlayerController private constructor(
     private suspend fun handleQueueReady(
         result: QueueBuildResult.Ready,
         generation: Int = queueGeneration,
+        rotateToClickedSong: Boolean = true,
     ) {
         if (generation != queueGeneration) {
             Timber.i("handleQueueReady: stale build (gen=$generation), ignoring")
@@ -373,7 +392,10 @@ class PlayerController private constructor(
 
             if (clickedSongId != null) {
                 val clickedIdx = queueManager.indexOf(clickedSongId)
-                if (clickedIdx > 0) {
+                // Full builds rotate the clicked song to the front; lazy builds are still
+                // streaming pages, so keep playlist order and jump to its real index instead.
+                // Shuffle still pins the clicked song first.
+                if (clickedIdx > 0 && (rotateToClickedSong || shouldShuffle)) {
                     val rotated = queueManager.queue.subList(clickedIdx, queueManager.size) +
                         queueManager.queue.subList(0, clickedIdx)
                     queueManager.setQueue(rotated)
@@ -388,12 +410,11 @@ class PlayerController private constructor(
             }
 
             val items = queueManager.queue
-            val index = if (clickedSongId != null) {
-                0
-            } else if (shouldShuffle) {
+            val rotatedToClicked = clickedSongId != null && (rotateToClickedSong || shouldShuffle)
+            val index = if (rotatedToClicked || shouldShuffle) {
                 0
             } else {
-                result.startIndex
+                result.startIndex.coerceIn(0, items.lastIndex.coerceAtLeast(0))
             }
             items to index
         }
