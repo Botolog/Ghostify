@@ -60,8 +60,9 @@ import java.io.File
  * Playback starts as soon as the queue is built: embedded artwork is attached to the
  * currently-playing item only. media3's legacy session stub decodes every queued item's
  * `artworkData` into a full-resolution bitmap when it updates the platform session, so
- * stamping the whole queue leaks native memory; instead the current item's cover is
- * (re)applied on every media-item transition.
+ * stamping the whole queue leaks native memory. The next item's cover is prefetched near
+ * the end of the current track, and natural auto-transitions adopt that prefetched art
+ * without replacing the playing MediaItem (which would reload the source and stutter).
  *
  * All player access happens on the main thread (the player's own thread); queue building and
  * artwork extraction run on [Dispatchers.IO].
@@ -96,6 +97,12 @@ class PlayerController private constructor(
     private var lastError: PlayerError? = null
     private var tickerJob: Job? = null
     private var saveJob: Job? = null
+
+    /** Background artwork resolution for the next item, prefetched before it becomes current. */
+    private var artworkPrefetchJob: Job? = null
+
+    /** Song id whose artwork was already prefetched/attempted for the *next* transition. */
+    private var prefetchedArtworkSongId: String? = null
 
     /**
      * Song id whose artwork is currently stamped on the timeline's current item, or `null`.
@@ -329,6 +336,7 @@ class PlayerController private constructor(
             Timber.w("playPlaylist: nothing to play")
             nothingToPlay = true
             lastError = null
+            resetArtworkPrefetch()
             currentArtworkSongId = null
             artworkByMediaId.clear()
             queueManager.clear()
@@ -399,6 +407,7 @@ class PlayerController private constructor(
             }
             nothingToPlay = false
             lastError = null
+            resetArtworkPrefetch()
             artworkByMediaId.clear()
             artworkByMediaId.pinnedKey = mediaItems.items.getOrNull(startIndex)?.mediaId
             exoPlayer.shuffleModeEnabled = false
@@ -483,20 +492,23 @@ class PlayerController private constructor(
      * Stamps [art] onto — or clears it (`art == null`) from — the timeline item for [songId],
      * returning `true` when the timeline changed.
      *
-     * Carrying art is exclusive to the current item. media3's legacy session stub
-     * (`MediaSessionLegacyStub.updateQueue`) walks the whole timeline and decodes every item's
-     * `artworkData` into a full-resolution bitmap, so setting art on a non-current item is
-     * refused here; clearing is allowed anywhere so a previously-current item can be stripped
-     * as playback moves on. `DefaultMediaNotificationProvider` reads only the current item, so
-     * current-item art is all the notification/lockscreen needs.
+     * Only the current item and (briefly, via [prefetchNextItemArtwork]) the next item may
+     * carry art. media3's legacy session stub (`MediaSessionLegacyStub.updateQueue`) walks the
+     * whole timeline and decodes every item's `artworkData` into a full-resolution bitmap, so
+     * stamping the whole queue leaks native memory. Clearing is allowed anywhere so a
+     * previously-current item can be stripped as playback moves on.
      *
-     * Must run on the main thread. Indices are resolved via [findExoPlayerIndex] and the
-     * current item's position/play state are restored around the replace so there is no
-     * audible glitch or restart.
+     * Must run on the main thread. Indices are resolved via [findExoPlayerIndex]; the current
+     * item's position/play state are restored around a current-item replace so manual updates
+     * do not reset playback.
      *
      * @return true when the timeline was changed.
      */
-    private fun setExoPlayerArtwork(songId: String, art: ByteArray?): Boolean {
+    private fun setExoPlayerArtwork(
+        songId: String,
+        art: ByteArray?,
+        allowNonCurrent: Boolean = false,
+    ): Boolean {
         val idx = findExoPlayerIndex(songId) ?: return false
         val existing = try {
             exoPlayer.getMediaItemAt(idx)
@@ -509,11 +521,12 @@ class PlayerController private constructor(
             false
         }
         if (art != null) {
-            // Never stamp art onto a non-current item: that is what leaks native memory.
-            if (!isCurrent) return false
+            // Only the current item and the deliberately prefetched next item may carry art:
+            // stamping the whole queue is what leaks native memory in media3's legacy stub.
+            if (!isCurrent && !allowNonCurrent) return false
             // Already carries art: idempotent no-op (also breaks the replace-induced loop).
             if (existing.mediaMetadata.artworkData != null) {
-                currentArtworkSongId = songId
+                if (isCurrent) currentArtworkSongId = songId
                 return false
             }
         } else if (existing.mediaMetadata.artworkData == null) {
@@ -546,7 +559,7 @@ class PlayerController private constructor(
             isAdjustingArtwork = false
         }
         if (art != null) {
-            currentArtworkSongId = songId
+            if (isCurrent) currentArtworkSongId = songId
         } else if (currentArtworkSongId == songId) {
             currentArtworkSongId = null
         }
@@ -602,11 +615,12 @@ class PlayerController private constructor(
     }
 
     /**
-     * Ensures exactly the current item carries artwork.
+     * Ensures the current item carries artwork for non-natural transitions (initial sync,
+     * explicit seeks, reorders). The previous item is stripped immediately; the current item
+     * is stamped from cache or resolved off the main thread.
      *
-     * Any previously-current item is stripped first, then the current item's cover is resolved
-     * (bounded cache -> local cover file -> embedded MP3 tag) and stamped, so the
-     * notification/lockscreen always shows the right art while no other item retains any.
+     * Natural auto-transitions use prefetched artwork instead (see
+     * [handleNaturalTransitionArtwork]) so the playing media item is never replaced mid-play.
      *
      * Must run on the main thread.
      */
@@ -626,17 +640,148 @@ class PlayerController private constructor(
             setExoPlayerArtwork(songId, cached)
             return
         }
-        applyArtworkToCurrent(songId)
+        applyArtworkToCurrent(songId, replaceCurrentTimelineItem = true)
     }
 
     /**
-     * Resolves [songId]'s cover off the main thread and stamps it onto the current item.
+     * Handles artwork on an automatic (end-of-track) transition without touching ExoPlayer's
+     * timeline for the newly-playing item.
      *
-     * The bounded [artworkByMediaId] cache is written on the main thread only. Aborts when the
-     * queue generation moved on or the track is no longer current, so a slow read can never
-     * paint art onto the wrong item.
+     * Replacing the current MediaItem — even with the same URI — makes ExoPlayer rebuild its
+     * media source and seek back, which is the audible stutter at the boundary. We therefore
+     * prefetch the next item's art while the current track is finishing and simply adopt it
+     * here. If the prefetch missed (very short/unknown-duration track), the art is resolved
+     * for the app UI only; playback is never interrupted for artwork.
      */
-    private fun applyArtworkToCurrent(songId: String) {
+    private fun handleNaturalTransitionArtwork() {
+        val current = try { exoPlayer.currentMediaItem } catch (_: Exception) { null } ?: return
+        val songId = current.mediaId
+        if (current.mediaMetadata.artworkData != null) {
+            currentArtworkSongId = songId
+            return
+        }
+        currentArtworkSongId = null
+        applyArtworkToCurrent(songId, replaceCurrentTimelineItem = false)
+    }
+
+    /**
+     * Starts fetching the next item's artwork once the current track is close to ending.
+     * The next timeline item is non-current, so stamping it does not disturb playback.
+     */
+    private fun prefetchNextItemArtwork() {
+        val count = try { exoPlayer.mediaItemCount } catch (_: Exception) { 0 }
+        if (count <= 1) return
+        val currentIndex = try { exoPlayer.currentMediaItemIndex } catch (_: Exception) { -1 }
+        if (currentIndex !in 0 until count) return
+        val currentId = try { exoPlayer.currentMediaItem?.mediaId } catch (_: Exception) { null } ?: return
+        val nextIndex = nextIndexForArtworkPrefetch(currentIndex, count)
+        if (nextIndex < 0 || nextIndex == currentIndex) return
+        val nextItem = try { exoPlayer.getMediaItemAt(nextIndex) } catch (_: Exception) { return }
+        val nextId = nextItem.mediaId
+        if (prefetchedArtworkSongId == nextId) return
+        if (nextItem.mediaMetadata.artworkData != null) {
+            prefetchedArtworkSongId = nextId
+            return
+        }
+        val queueItem = queueManager.getOrNull(nextIndex)?.takeIf { it.songId == nextId } ?: return
+        val generation = queueGeneration
+        prefetchedArtworkSongId = nextId
+        artworkPrefetchJob?.cancel()
+        artworkPrefetchJob = scope.launch {
+            val cached = artworkByMediaId[nextId]
+            val art = cached ?: withContext(Dispatchers.IO) {
+                cheapFileArtwork(queueItem)
+                    ?: runCatching { artworkExtractor.extractArtwork(queueItem.filePath) }.getOrNull()
+            } ?: return@launch
+            withContext(Dispatchers.Main.immediate) {
+                if (generation != queueGeneration) return@withContext
+                val nowIndex = try { exoPlayer.currentMediaItemIndex } catch (_: Exception) { -1 }
+                val nowCount = try { exoPlayer.mediaItemCount } catch (_: Exception) { 0 }
+                val nowCurrentId = try { exoPlayer.currentMediaItem?.mediaId } catch (_: Exception) { null }
+                if (nowCurrentId != currentId || nowIndex !in 0 until nowCount) return@withContext
+                if (nextIndexForArtworkPrefetch(nowIndex, nowCount) != nextIndex) return@withContext
+                val stillSame = try {
+                    exoPlayer.getMediaItemAt(nextIndex).mediaId == nextId
+                } catch (_: Exception) {
+                    false
+                }
+                if (!stillSame || nowCurrentId == nextId) return@withContext
+                artworkByMediaId[nextId] = art
+                // Keep only the playing item and its prefetched successor; strip older art
+                // far away from a track boundary so the legacy session stub stays bounded.
+                stripArtworkExcept(setOf(nowCurrentId, nextId))
+                setExoPlayerArtwork(nextId, art, allowNonCurrent = true)
+            }
+        }
+    }
+
+    /**
+     * Runs from the position ticker; once the current track is in its final window, ensure the
+     * next item is ready with its artwork before the natural boundary.
+     */
+    private fun maybePrefetchNextArtwork() {
+        val duration = try { exoPlayer.duration } catch (_: Exception) { PlaybackConstants.TIME_UNSET }
+        if (duration == PlaybackConstants.TIME_UNSET || duration <= 0L) return
+        val position = try { exoPlayer.currentPosition } catch (_: Exception) { 0L }
+            .coerceAtLeast(0L)
+        val remaining = duration - position
+        if (remaining < 0L || remaining > NEXT_ARTWORK_PREFETCH_WINDOW_MS) return
+        prefetchNextItemArtwork()
+    }
+
+    private fun nextIndexForArtworkPrefetch(currentIndex: Int, count: Int): Int {
+        if (count <= 0 || currentIndex !in 0 until count) return -1
+        if (currentIndex + 1 < count) return currentIndex + 1
+        val repeat = try { exoPlayer.repeatMode } catch (_: Exception) { Player.REPEAT_MODE_OFF }
+        if (repeat == Player.REPEAT_MODE_ONE) return -1
+        val wraps = repeat == Player.REPEAT_MODE_ALL ||
+            (repeat == Player.REPEAT_MODE_OFF && loopPlaylistsEnabled)
+        return if (wraps) 0 else -1
+    }
+
+    /** Removes artworkData from every timeline item whose mediaId is not in [keepSongIds]. */
+    private fun stripArtworkExcept(keepSongIds: Set<String>) {
+        val count = try { exoPlayer.mediaItemCount } catch (_: Exception) { return }
+        val stale = ArrayList<Pair<Int, MediaItem>>()
+        for (i in 0 until count) {
+            val item = try { exoPlayer.getMediaItemAt(i) } catch (_: Exception) { continue }
+            if (item.mediaMetadata.artworkData != null && item.mediaId !in keepSongIds) {
+                stale.add(i to item)
+            }
+        }
+        if (stale.isEmpty()) return
+        isAdjustingArtwork = true
+        try {
+            for ((index, item) in stale) {
+                try {
+                    exoPlayer.replaceMediaItem(index, stripArtworkData(item))
+                } catch (t: Exception) {
+                    Timber.e(t, "stripArtworkExcept: FAILED for ${item.mediaId} at $index")
+                }
+                if (currentArtworkSongId == item.mediaId) currentArtworkSongId = null
+            }
+        } finally {
+            isAdjustingArtwork = false
+        }
+    }
+
+    private fun resetArtworkPrefetch() {
+        artworkPrefetchJob?.cancel()
+        artworkPrefetchJob = null
+        prefetchedArtworkSongId = null
+    }
+
+    /**
+     * Resolves [songId]'s cover off the main thread and records it in the bounded cache.
+     *
+     * When [replaceCurrentTimelineItem] is true (manual/initial flows) the resolved art is
+     * also stamped onto the current timeline item. Natural transitions pass false so the
+     * playing item is never replaced.
+     */
+    private fun applyArtworkToCurrent(
+        songId: String,
+        replaceCurrentTimelineItem: Boolean = true,
+    ) {
         val generation = queueGeneration
         val queueItem = queueManager.getOrNull(queueManager.indexOf(songId)) ?: return
         val filePath = queueItem.filePath
@@ -648,7 +793,10 @@ class PlayerController private constructor(
                 if (generation != queueGeneration) return@withContext
                 if (exoPlayer.currentMediaItem?.mediaId != songId) return@withContext
                 artworkByMediaId[songId] = art
-                setExoPlayerArtwork(songId, art)
+                if (replaceCurrentTimelineItem) {
+                    setExoPlayerArtwork(songId, art)
+                }
+                publishSnapshot()
             }
         }
     }
@@ -727,6 +875,7 @@ class PlayerController private constructor(
                     }
                     nothingToPlay = false
                     lastError = null
+                    resetArtworkPrefetch()
                     artworkByMediaId.clear()
                     artworkByMediaId.pinnedKey = mediaItems.items.getOrNull(startIndex)?.mediaId
                     artworkByMediaId.putAll(mediaItems.artwork)
@@ -991,6 +1140,7 @@ class PlayerController private constructor(
         val savedPosition = exoPlayer.currentPosition
         val wasPlaying = exoPlayer.isPlaying
 
+        resetArtworkPrefetch()
         exoPlayer.moveMediaItem(fromIndex, toIndex)
 
         if (savedMediaId != null) {
@@ -1054,6 +1204,7 @@ class PlayerController private constructor(
         val savedMediaId = exoPlayer.currentMediaItem?.mediaId
         val savedPosition = exoPlayer.currentPosition
         val wasPlaying = exoPlayer.isPlaying
+        resetArtworkPrefetch()
 
         when (mutation) {
             is QueueMutation.Add -> {
@@ -1249,6 +1400,7 @@ class PlayerController private constructor(
         tickerJob?.cancel()
         saveJob?.cancel()
         backfillJob?.cancel()
+        artworkPrefetchJob?.cancel()
         cancelSleepTimerJob()
         exoPlayer.removeListener(this)
         mediaController?.release()
@@ -1294,6 +1446,7 @@ class PlayerController private constructor(
         nothingToPlay = false
         lastError = null
         endOfQueueHandled = false
+        resetArtworkPrefetch()
         currentArtworkSongId = null
         artworkByMediaId.clear()
         queueManager.clear()
@@ -1317,11 +1470,17 @@ class PlayerController private constructor(
                 exoPlayer.repeatMode == Player.REPEAT_MODE_ALL &&
                 loopPlaylistsEnabled &&
                 queueManager.isShuffled
+        resetArtworkPrefetch()
         if (completedRepeatAllCycle) {
             startNextQueueCycle(reshuffle = true)
+        } else if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+            // Never replace the just-started item: use prefetched art (or leave the timeline
+            // untouched on a prefetch miss) so the natural track boundary stays gapless.
+            handleNaturalTransitionArtwork()
+            publishSnapshot()
         } else {
-            // Stamp art on the new current item and strip it from the previous one, so the
-            // notification/lockscreen keep following the track without leaking native memory.
+            // Explicit seek/initial transition: stamp art on the new current item and strip
+            // it from the previous one (these transitions are not gapless anyway).
             refreshCurrentItemArtwork()
             publishSnapshot()
         }
@@ -1412,6 +1571,7 @@ class PlayerController private constructor(
     }
 
     private fun syncExoPlayerFromQueueManager(anchoredIndex: Int? = null) {
+        resetArtworkPrefetch()
         isSyncingExoPlayer = true
         try {
             resequenceExoPlayerFromQueueManager(anchoredIndex)
@@ -1731,6 +1891,7 @@ class PlayerController private constructor(
                 _state.update { current ->
                     if (position == current.positionMs) current else current.copy(positionMs = position)
                 }
+                maybePrefetchNextArtwork()
                 delay(TICK_INTERVAL_MS)
             }
         }
@@ -1793,6 +1954,13 @@ class PlayerController private constructor(
 
         /** Interval in milliseconds between position-ticker updates. */
         private const val TICK_INTERVAL_MS = 250L
+
+        /**
+         * How long before the end of the current track the next item's artwork is prefetched.
+         * Running well ahead of the boundary means the next item is already complete when
+         * ExoPlayer transitions naturally, so no timeline replacement is needed there.
+         */
+        private const val NEXT_ARTWORK_PREFETCH_WINDOW_MS = 15_000L
 
         /**
          * Interval in milliseconds between sleep-ticker updates.

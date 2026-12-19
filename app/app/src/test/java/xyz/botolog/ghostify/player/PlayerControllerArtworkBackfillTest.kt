@@ -318,6 +318,50 @@ class PlayerControllerArtworkBackfillTest {
         assertArrayEquals(artFor("song-0"), mediaItems[0].mediaMetadata.artworkData)
     }
 
+    @Test
+    fun naturalTransitionUsesPrefetchedArtworkWithoutReplacingPlayingItem() {
+        buildController(ArtworkExtractor { path -> artFor(path) })
+        controller.playPlaylist(ids().map(::queueItem).map(::song), startSongId = ids().first(), playlistId = "p1")
+        awaitTimelineApplied()
+
+        // Put the current track inside the prefetch window and wait for the next item's art.
+        position = 175_000L
+        awaitArtwork("song-1")
+        position = 5_000L
+
+        // From here on, the natural boundary must not touch the playing media item at all.
+        currentIndex = 1
+        io.mockk.clearMocks(exoPlayer, answers = false)
+        every { exoPlayer.currentMediaItem } answers { mediaItems.getOrNull(currentIndex) }
+        every { exoPlayer.currentMediaItemIndex } answers { currentIndex }
+
+        controller.onMediaItemTransition(mediaItems[1], Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+
+        io.mockk.verify(exactly = 0) { exoPlayer.replaceMediaItem(any<Int>(), any()) }
+        io.mockk.verify(exactly = 0) { exoPlayer.seekTo(any<Int>(), any<Long>()) }
+        io.mockk.verify(exactly = 0) { exoPlayer.play() }
+        assertArrayEquals(artFor("/music/song-1.mp3"), mediaItems[1].mediaMetadata.artworkData)
+    }
+
+    @Test
+    fun naturalTransitionWithoutPrefetchedArtNeverReplacesThePlayingItem() {
+        buildController(ArtworkExtractor { path -> artFor(path) })
+        controller.playPlaylist(ids().map(::queueItem).map(::song), startSongId = ids().first(), playlistId = "p1")
+        awaitTimelineApplied()
+        currentIndex = 1
+        io.mockk.clearMocks(exoPlayer, answers = false)
+        every { exoPlayer.currentMediaItem } answers { mediaItems.getOrNull(currentIndex) }
+        every { exoPlayer.currentMediaItemIndex } answers { currentIndex }
+
+        controller.onMediaItemTransition(mediaItems[1], Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+
+        io.mockk.verify(exactly = 0) { exoPlayer.replaceMediaItem(eq(1), any()) }
+        io.mockk.verify(exactly = 0) { exoPlayer.seekTo(any<Int>(), any<Long>()) }
+        awaitCondition("ui artwork cache updated for new current", 5_000) {
+            controller.state.value.currentItem?.artworkBytes != null
+        }
+    }
+
     private fun savedState(currentSongId: String) = PlayerStatePersistence.SavedState(
         currentSongId = currentSongId,
         playlistId = "p1",
