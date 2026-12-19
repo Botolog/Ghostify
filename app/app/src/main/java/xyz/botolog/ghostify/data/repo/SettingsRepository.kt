@@ -64,6 +64,13 @@ class SettingsRepository(private val settingDao: SettingDao) {
         /** Preference key for the selected mStream library (vpath). */
         const val KEY_MSTREAM_LIBRARY = "mstream_library"
 
+        /**
+         * Preference key for the durable queue of playlist ids whose mStream sync
+         * has been requested but not completed yet. Persisted so an app restart
+         * resumes interrupted syncs instead of dropping them.
+         */
+        const val KEY_MSTREAM_PENDING_SYNC = "mstream_pending_sync_playlists"
+
         // ── Defaults ──────────────────────────────────────────────────
 
         /** Default storage directory name. */
@@ -647,6 +654,24 @@ class SettingsRepository(private val settingDao: SettingDao) {
     /** Persists the selected mStream library (vpath) name. */
     suspend fun setMStreamLibrary(value: String) {
         set(KEY_MSTREAM_LIBRARY, value.trim())
+    }
+
+    /** Reads the persisted ids of playlists still waiting for an mStream sync. */
+    suspend fun getMStreamPendingSyncPlaylistIds(): List<String> =
+        get(KEY_MSTREAM_PENDING_SYNC, "")
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    /** Persists the ids of playlists still waiting for an mStream sync. */
+    suspend fun setMStreamPendingSyncPlaylistIds(ids: Collection<String>) {
+        val encoded = ids
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString("\n")
+        set(KEY_MSTREAM_PENDING_SYNC, encoded)
     }
 
     // ── Private helpers ───────────────────────────────────────────────

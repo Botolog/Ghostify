@@ -41,6 +41,7 @@ class MStreamSyncManagerTest {
 
     private val playlists = LinkedHashMap<String, PlaylistEntity>()
     private val songs = LinkedHashMap<String, SongEntity>()
+    private val pendingSyncIds = LinkedHashSet<String>()
     private val playlistFlow = MutableStateFlow<List<PlaylistEntity>>(emptyList())
     private val songFlow = MutableStateFlow<List<SongEntity>>(emptyList())
 
@@ -65,6 +66,11 @@ class MStreamSyncManagerTest {
         coEvery { settings.getMStreamUsername() } answers { configUsername }
         coEvery { settings.getMStreamEnabled() } answers { configEnabled }
         coEvery { settings.getMStreamLibrary() } answers { configLibrary }
+        coEvery { settings.getMStreamPendingSyncPlaylistIds() } answers { pendingSyncIds.toList() }
+        coEvery { settings.setMStreamPendingSyncPlaylistIds(any()) } answers {
+            pendingSyncIds.clear()
+            pendingSyncIds.addAll(firstArg<Collection<String>>())
+        }
 
         playlistDao = mockk()
         songDao = mockk()
@@ -524,21 +530,18 @@ class MStreamSyncManagerTest {
     }
 
     @Test
-    fun secondSyncProbesServerAndSkipsMatchingTracksWithoutUploadingAudio() = runTest {
+    fun secondSyncTrustsMatchingManifestAndSkipsProbeAndUpload() = runTest {
         addPlaylist("p1", name = "Road")
         val one = localFile("one.mp3")!!
         addSong("s1", "p1", "One", file = one, position = 0)
         manager.syncPlaylist("p1")
         assertEquals(1, remote.uploaded.size)
 
-        remote.probeHandler = { path ->
-            MStreamRemoteFile(exists = true, size = 4L)
-        }
         val second = manager.syncPlaylist("p1") as MStreamSyncOutcome.Success
 
         assertEquals(0, second.uploadedTracks)
         assertEquals(1, remote.uploaded.size)
-        assertEquals(listOf("Music/Ghostify/Road/one.mp3"), remote.probed)
+        assertTrue(remote.probed.isEmpty())
         val sidecarJson = remote.sidecarFiles["Music/Ghostify/Road/${MStreamPlaylistSidecar.FILE_NAME}"]!!
         val sidecarSong = MStreamPlaylistSidecar.decode(sidecarJson)!!
             .songs["Music/Ghostify/Road/one.mp3"]!!
@@ -548,21 +551,41 @@ class MStreamSyncManagerTest {
     }
 
     @Test
-    fun syncReuploadsWhenServerReportsFileMissingOrDifferentSize() = runTest {
+    fun legacyServerPathReuploadsWhenServerReportsFileMissing() = runTest {
         addPlaylist("p1", name = "Road")
-        addSong("s1", "p1", "One", file = localFile("one.mp3"))
-        manager.syncPlaylist("p1")
-        assertEquals(1, remote.uploaded.size)
+        addSong(
+            "s1",
+            "p1",
+            "One",
+            file = localFile("one.mp3"),
+            mstreamFilepath = "Music/Ghostify/Road/one.mp3",
+        )
+        remote.probeHandler = { MStreamRemoteFile(exists = false) }
 
-        remote.probeHandler = { path -> MStreamRemoteFile(exists = false) }
         val missing = manager.syncPlaylist("p1") as MStreamSyncOutcome.Success
-        assertEquals(1, missing.uploadedTracks)
-        assertEquals(2, remote.uploaded.size)
 
-        remote.probeHandler = { path -> MStreamRemoteFile(exists = true, size = 999L) }
+        assertEquals(1, missing.uploadedTracks)
+        assertEquals(1, remote.uploaded.size)
+        assertEquals(listOf("Music/Ghostify/Road/one.mp3"), remote.probed)
+    }
+
+    @Test
+    fun legacyServerPathReuploadsWhenServerReportsDifferentSize() = runTest {
+        addPlaylist("p1", name = "Road")
+        addSong(
+            "s1",
+            "p1",
+            "One",
+            file = localFile("one.mp3"),
+            mstreamFilepath = "Music/Ghostify/Road/one.mp3",
+        )
+        remote.probeHandler = { MStreamRemoteFile(exists = true, size = 999L) }
+
         val wrongSize = manager.syncPlaylist("p1") as MStreamSyncOutcome.Success
+
         assertEquals(1, wrongSize.uploadedTracks)
-        assertEquals(3, remote.uploaded.size)
+        assertEquals(1, remote.uploaded.size)
+        assertEquals(listOf("Music/Ghostify/Road/one.mp3"), remote.probed)
     }
 
     @Test
@@ -603,6 +626,99 @@ class MStreamSyncManagerTest {
             remote.saved,
         )
         assertEquals("Music/Ghostify/Road/one.mp3", songs["s1"]!!.mstreamFilepath)
+    }
+
+    // ── persisted pending sync queue ─────────────────────────────────
+
+    @Test
+    fun failedPlaylistSyncStaysQueuedAndResumesOnNextRun() = runTest {
+        addPlaylist("p1", name = "Road")
+        addSong("s1", "p1", "One", file = localFile("one.mp3"))
+        remote.failUploadNames = setOf("one.mp3")
+
+        val failed = manager.syncPlaylist("p1")
+        assertTrue(failed is MStreamSyncOutcome.Failed)
+        assertEquals(setOf("p1"), pendingSyncIds)
+
+        remote.failUploadNames = emptySet()
+        val resumed = manager.resumePendingSync()
+        assertEquals(1, resumed.playlistsSynced)
+        assertEquals(1, resumed.tracksUploaded)
+        assertTrue(pendingSyncIds.isEmpty())
+    }
+
+    @Test
+    fun successfulPlaylistSyncClearsItsPendingEntry() = runTest {
+        addPlaylist("p1", name = "Road")
+        addSong("s1", "p1", "One", file = localFile("one.mp3"))
+
+        val outcome = manager.syncPlaylist("p1")
+
+        assertTrue(outcome is MStreamSyncOutcome.Success)
+        assertTrue(pendingSyncIds.isEmpty())
+    }
+
+    @Test
+    fun resumePendingSyncOnlyProcessesQueuedPlaylists() = runTest {
+        addPlaylist("p1", name = "Queued")
+        addSong("s1", "p1", "One", file = localFile("one.mp3"))
+        addPlaylist("p2", name = "Idle")
+        addSong("s2", "p2", "Two", file = localFile("two.mp3"))
+        pendingSyncIds += "p1"
+
+        val result = manager.resumePendingSync()
+
+        assertEquals(1, result.playlistsSynced)
+        assertEquals(listOf("one.mp3"), remote.uploaded.map { it.first })
+        assertTrue(pendingSyncIds.isEmpty())
+        assertEquals(listOf("Queued"), remote.saved.map { it.first })
+    }
+
+    @Test
+    fun downloadFinishedSyncIsNoOpUnlessPlaylistWasQueued() = runTest {
+        addPlaylist("p1", name = "Road")
+        addSong("s1", "p1", "One", file = localFile("one.mp3"))
+
+        assertNull(manager.syncPendingPlaylist("p1"))
+        assertTrue(remote.saved.isEmpty())
+
+        manager.enqueuePlaylistSync("p1")
+        val outcome = manager.syncPendingPlaylist("p1")
+        assertTrue(outcome is MStreamSyncOutcome.Success)
+        assertTrue(pendingSyncIds.isEmpty())
+        assertEquals(1, remote.saved.size)
+    }
+
+    @Test
+    fun resumePendingSyncDefersPlaylistWithActiveDownload() = runTest {
+        addPlaylist("p1", name = "Road")
+        addSong("s1", "p1", "One", file = localFile("one.mp3"), status = SongStatus.QUEUED)
+        pendingSyncIds += "p1"
+
+        val result = manager.resumePendingSync()
+
+        assertEquals(0, result.playlistsSynced)
+        assertTrue(remote.saved.isEmpty())
+        assertEquals(setOf("p1"), pendingSyncIds)
+    }
+
+    @Test
+    fun syncAllPlaylistsPersistsQueueBeforeNetworkSoInterruptedRunResumes() = runTest {
+        addPlaylist("p1", name = "Spotify List")
+        addSong("s1", "p1", "One", file = localFile("one.mp3"))
+        addPlaylist("p2", name = "Restored", origin = PlaylistOrigin.MSTREAM, mstreamName = "Restored")
+        addSong("s2", "p2", "Two", file = localFile("two.mp3"))
+        remote.failUploadNames = setOf("one.mp3")
+
+        val result = manager.syncAllPlaylists()
+        assertEquals(1, result.failures.size)
+        assertEquals(setOf("p1"), pendingSyncIds)
+
+        remote.failUploadNames = emptySet()
+        val resumed = manager.resumePendingSync()
+        assertEquals(1, resumed.playlistsSynced)
+        assertTrue(pendingSyncIds.isEmpty())
+        assertEquals(listOf("Spotify List"), remote.saved.map { it.first })
     }
 
     // ── deletePlaylist ───────────────────────────────────────────────

@@ -110,6 +110,7 @@ class LibraryViewModelMStreamTest {
         advanceUntilIdle()
 
         verify(exactly = 1) { downloads.downloadAll("p1") }
+        assertEquals(listOf("p1"), controller.enqueuedSyncCalls)
         assertFalse(viewModel.state.value.serverPlaylists.any { it.name == "Road" })
         viewModel.clear()
         advanceUntilIdle()
@@ -126,6 +127,7 @@ class LibraryViewModelMStreamTest {
 
     private class FakeController : MStreamSyncController {
         var listed: List<MStreamServerPlaylistInfo> = emptyList()
+        val enqueuedSyncCalls = ArrayList<String>()
         var prepared = MStreamRestoreResult(
             playlistId = "p1",
             playlistName = "Road",
@@ -149,6 +151,10 @@ class LibraryViewModelMStreamTest {
         override suspend fun listPlaylists(): List<MStreamServerPlaylistInfo> = listed
 
         override suspend fun restorePlaylist(name: String): MStreamRestoreResult = prepared
+
+        override suspend fun enqueuePlaylistSync(playlistId: String) {
+            enqueuedSyncCalls += playlistId
+        }
 
         override suspend fun prepareRestorePlaylist(name: String): MStreamRestoreResult {
             listed = listed.filterNot { it.name == name }

@@ -176,6 +176,14 @@ class SettingsViewModelMStreamTest {
         advanceUntilIdle()
 
         coVerify(exactly = 1) { settings.setMStreamEnabled(true) }
+        assertEquals(1, controller.enqueueAllCalls)
+        assertEquals(1, controller.startPendingCalls)
+
+        viewModel.setMStreamEnabled(false)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { settings.setMStreamEnabled(false) }
+        assertEquals(1, controller.clearPendingCalls)
         viewModel.clear()
         advanceUntilIdle()
     }
@@ -232,6 +240,7 @@ class SettingsViewModelMStreamTest {
         assertTrue(state.mstreamLibraries.isEmpty())
         assertTrue(state.mstreamServerPlaylists.isEmpty())
         coVerify { settings.setMStreamEnabled(false) }
+        assertEquals(1, controller.clearPendingCalls)
         viewModel.clear()
         advanceUntilIdle()
     }
@@ -450,6 +459,9 @@ class SettingsViewModelMStreamTest {
 
         var lastTestConnection: Triple<String, String, String>? = null
         val restoredCalls = ArrayList<String>()
+        var enqueueAllCalls = 0
+        var startPendingCalls = 0
+        var clearPendingCalls = 0
 
         override suspend fun testConnection(
             baseUrl: String,
@@ -466,6 +478,18 @@ class SettingsViewModelMStreamTest {
         override suspend fun syncAllPlaylists(): MStreamBatchSyncResult = syncAllHandler()
 
         override suspend fun listPlaylists(): List<MStreamServerPlaylistInfo> = listHandler()
+
+        override suspend fun enqueueAllPlaylistsSync() {
+            enqueueAllCalls++
+        }
+
+        override fun startPendingSyncInBackground() {
+            startPendingCalls++
+        }
+
+        override suspend fun clearPendingSync() {
+            clearPendingCalls++
+        }
 
         override suspend fun restorePlaylist(name: String): MStreamRestoreResult {
             restoredCalls += name

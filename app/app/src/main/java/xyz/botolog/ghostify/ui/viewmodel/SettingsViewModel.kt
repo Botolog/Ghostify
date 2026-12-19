@@ -605,7 +605,21 @@ class SettingsViewModel(
                     return@launch
                 }
             }
-            withContext(ioDispatcher) { settings.setMStreamEnabled(enabled) }
+            if (enabled) {
+                val controller = mstreamSync
+                if (controller != null) {
+                    try {
+                        withContext(ioDispatcher) { controller.enqueueAllPlaylistsSync() }
+                    } catch (e: Exception) {
+                        Timber.w(e, "SettingsViewModel.setMStreamEnabled: could not queue sync")
+                    }
+                }
+                withContext(ioDispatcher) { settings.setMStreamEnabled(true) }
+                controller?.startPendingSyncInBackground()
+            } else {
+                withContext(ioDispatcher) { settings.setMStreamEnabled(false) }
+                runCatching { mstreamSync?.clearPendingSync() }
+            }
             MStreamRefreshBus.requestRefresh()
         }
     }
@@ -719,6 +733,7 @@ class SettingsViewModel(
             withContext(ioDispatcher) {
                 mstreamCredentials.clear()
                 settings.setMStreamEnabled(false)
+                runCatching { mstreamSync?.clearPendingSync() }
             }
             _state.update {
                 it.copy(

@@ -231,7 +231,16 @@ class PlaylistDetailViewModel(
 
     override fun downloadAll() {
         Timber.i("PlaylistDetailViewModel.downloadAll: START")
-        downloads.downloadAll(playlistId)
+        val controller = mstreamSync
+        if (controller == null) {
+            downloads.downloadAll(playlistId)
+            return
+        }
+        launch {
+            runCatching { controller.enqueuePlaylistSync(playlistId) }
+                .onFailure { Timber.w(it, "PlaylistDetailViewModel.downloadAll: mStream enqueue failed") }
+            downloads.downloadAll(playlistId)
+        }
     }
 
     override fun sync() {
@@ -259,22 +268,38 @@ class PlaylistDetailViewModel(
                             it.status == DataSongStatus.PENDING || it.status == DataSongStatus.FAILED
                         }
                     }.getOrDefault(false)
-                    if (hasMissingAudio) downloads.downloadAll(playlistId)
+                    if (hasMissingAudio) {
+                        // Re-uploads tracks that fall back to the regular downloader once
+                        // the download run completes.
+                        runCatching { controller?.enqueuePlaylistSync(playlistId) }
+                        downloads.downloadAll(playlistId)
+                    }
                     return@launch
                 }
                 val result = syncer.syncPlaylist(playlistId)
-                if (result.added > 0 || result.requeued > 0) {
+                val hasDownloads = result.added > 0 || result.requeued > 0
+                val controller = mstreamSync
+                if (hasDownloads && controller != null) {
+                    // Queue the mStream sync before downloads start so the post-download
+                    // hook uploads the newly downloaded tracks even if this screen closes.
+                    runCatching { controller.enqueuePlaylistSync(playlistId) }
+                        .onFailure { Timber.w(it, "PlaylistDetailViewModel.sync: mStream enqueue failed") }
+                }
+                if (hasDownloads) {
                     downloads.downloadAll(playlistId)
                 }
                 error.value = null
                 sortRequests.trySend(_sortMode.value)
-                val controller = mstreamSync
-                if (controller != null) {
+                if (controller != null && !hasDownloads) {
+                    // No download run will follow, so push the synced playlist now.
                     val outcome = controller.syncPlaylist(playlistId)
                     Timber.i("PlaylistDetailViewModel.sync: mStream outcome=%s", outcome::class.simpleName)
                     if (outcome is MStreamSyncOutcome.Failed) {
                         Timber.w("PlaylistDetailViewModel.sync: mStream sync failed: ${outcome.message}")
                         error.value = outcome.message
+                    }
+                    if (outcome == MStreamSyncOutcome.Disabled) {
+                        error.value = "Enable mStream sync in Settings first."
                     }
                 }
             } catch (e: SyncException) {
@@ -319,6 +344,7 @@ class PlaylistDetailViewModel(
             val song = songRepo.getSong(trackId) ?: return@launch
             if (song.playlistId != playlistId) return@launch
             songRepo.setStatus(listOf(trackId), DataSongStatus.PENDING)
+            runCatching { mstreamSync?.enqueuePlaylistSync(playlistId) }
             downloads.downloadAll(playlistId)
         }
     }
@@ -379,6 +405,7 @@ class PlaylistDetailViewModel(
         Timber.i("PlaylistDetailViewModel.downloadSong: START $trackId")
         launch {
             songRepo.setStatus(listOf(trackId), DataSongStatus.PENDING)
+            runCatching { mstreamSync?.enqueuePlaylistSync(playlistId) }
             downloads.downloadAll(playlistId)
         }
     }
@@ -387,7 +414,6 @@ class PlaylistDetailViewModel(
         Timber.i("PlaylistDetailViewModel.reorderSong: START $songId -> $newPosition")
         launch {
             orderMutex.withLock { repo.reorderSong(songId, newPosition) }
-            syncMStreamAfterEdit()
         }
     }
 
@@ -397,18 +423,6 @@ class PlaylistDetailViewModel(
             val song = songRepo.getSong(trackId) ?: return@launch
             songRepo.delete(song)
             repo.refreshTrackCount(playlistId)
-            syncMStreamAfterEdit()
-        }
-    }
-
-    /** Pushes local playlist edits to mStream when sync is wired and enabled. */
-    private suspend fun syncMStreamAfterEdit() {
-        val controller = mstreamSync ?: return
-        when (val outcome = controller.syncPlaylist(playlistId)) {
-            is MStreamSyncOutcome.Failed ->
-                Timber.w("PlaylistDetailViewModel: mStream edit sync failed: ${outcome.message}")
-            is MStreamSyncOutcome.Success -> Unit
-            MStreamSyncOutcome.Disabled -> Unit
         }
     }
 
@@ -433,7 +447,6 @@ class PlaylistDetailViewModel(
         launch {
             val playlist = repo.getPlaylist(playlistId) ?: return@launch
             repo.updatePlaylist(playlist.copy(name = newName))
-            syncMStreamAfterEdit()
         }
     }
 

@@ -111,12 +111,22 @@ class GhostifyApplication : Application(), ImageLoaderFactory {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val crashMarker = PrefsCrashMarker(this)
         startPythonRuntime()
+        val recoveryGate = RecoveryGate()
         StartupBootstrap(
             crashHandler = GhostifyCrashHandler(FileLogCrashReporter(this, crashMarker)),
             recovery = KilledProcessRecovery(AppDatabase.get(this).recoveryDao()),
-            recoveryGate = RecoveryGate(),
+            recoveryGate = recoveryGate,
             scope = scope,
         ).onColdStart()
+        // Finish any mStream sync that was queued before the app process died.
+        scope.launch {
+            try {
+                recoveryGate.await()
+                container.mstreamSyncManager.resumePendingSync()
+            } catch (t: Throwable) {
+                Timber.w(t, "GhostifyApplication: resume pending mStream sync FAILED")
+            }
+        }
         crashMarker.markCleanStartup()
         Timber.i("Application started")
     }
@@ -230,12 +240,18 @@ class GhostifyContainer(private val context: Application) {
             it.setMusicStore(musicStore)
         }.manager().also { manager ->
             manager.addOnRunFinishedListener { playlistId, outcome ->
-                if (outcome == xyz.botolog.ghostify.download.RunOutcome.COMPLETED) {
+                val finished = outcome == xyz.botolog.ghostify.download.RunOutcome.COMPLETED ||
+                    outcome == xyz.botolog.ghostify.download.RunOutcome.IDLE
+                if (finished) {
                     mstreamSyncScope.launch {
                         try {
-                            val playlist = database.playlistDao().getById(playlistId)
-                            if (playlist != null) {
-                                mstreamSyncManager.syncPlaylist(playlistId)
+                            // Only syncs when the user's sync/download action queued it.
+                            val result = mstreamSyncManager.syncPendingPlaylist(playlistId)
+                            if (result is xyz.botolog.ghostify.mstream.MStreamSyncOutcome.Failed) {
+                                Timber.w(
+                                    "GhostifyApplication: post-download mStream sync failed: %s",
+                                    result.message,
+                                )
                             }
                         } catch (e: Exception) {
                             Timber.w(e, "GhostifyApplication: post-download mStream sync FAILED")

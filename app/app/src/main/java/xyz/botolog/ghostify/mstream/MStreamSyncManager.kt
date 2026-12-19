@@ -4,9 +4,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import xyz.botolog.ghostify.data.db.TransactionRunner
 import xyz.botolog.ghostify.data.db.dao.PlaylistDao
@@ -58,6 +66,31 @@ interface MStreamSyncController {
 
     /** Deletes a linked server playlist in an app-lifetime scope. */
     fun deletePlaylistInBackground(name: String) = Unit
+
+    /**
+     * Persists [playlistId] in the pending-sync queue. No network work is done;
+     * the queue is processed by [startPendingSyncInBackground], a completed
+     * download run, or the next app launch.
+     */
+    suspend fun enqueuePlaylistSync(playlistId: String) = Unit
+
+    /** Persists every local (non-mStream-origin) playlist in the pending-sync queue. */
+    suspend fun enqueueAllPlaylistsSync() = Unit
+
+    /** Clears the persisted pending-sync queue and cancels any background pass. */
+    suspend fun clearPendingSync() = Unit
+
+    /** Processes the persisted pending-sync queue (used on app start). */
+    suspend fun resumePendingSync(): MStreamBatchSyncResult = MStreamBatchSyncResult()
+
+    /** Launches [resumePendingSync] on an app-lifetime background scope. */
+    fun startPendingSyncInBackground() = Unit
+
+    /**
+     * Syncs [playlistId] only if it is still in the pending-sync queue. Used by
+     * the post-download hook so only explicitly queued playlists are uploaded.
+     */
+    suspend fun syncPendingPlaylist(playlistId: String): MStreamSyncOutcome? = null
 }
 
 /**
@@ -85,6 +118,12 @@ class MStreamSyncManager(
 
     /** App-lifetime scope so a mirror delete survives the detail screen closing. */
     private val backgroundScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
+    /** Serializes sync passes so pending-queue updates never race. */
+    private val syncMutex = Mutex()
+
+    @Volatile
+    private var backgroundSyncJob: Job? = null
 
     override suspend fun testConnection(
         baseUrl: String,
@@ -123,16 +162,13 @@ class MStreamSyncManager(
         // automatic sync paths; "Sync now" in Settings reports configuration
         // problems explicitly via syncAllPlaylists().
         if (config == null || !config.enabled) return@withContext MStreamSyncOutcome.Disabled
-        return@withContext try {
-            val remote = remoteFactory(config)
-            syncPlaylistWith(config, remote, playlistId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: MStreamException) {
-            MStreamSyncOutcome.Failed(e.userMessage())
-        } catch (e: Exception) {
-            Timber.w(e, "MStreamSyncManager.syncPlaylist: FAILED")
-            MStreamSyncOutcome.Failed(e.message ?: "mStream sync failed.")
+        syncMutex.withLock {
+            // Persist the request before touching the network so process death
+            // mid-sync leaves it queued for the next launch.
+            addPendingLocked(playlistId)
+            val outcome = runPlaylistSync(config, remoteFactory(config), playlistId)
+            if (outcome is MStreamSyncOutcome.Success) removePendingLocked(playlistId)
+            outcome
         }
     }
 
@@ -146,19 +182,113 @@ class MStreamSyncManager(
                 failures = listOf("Enable mStream sync in Settings first."),
             )
         }
-        val remote = remoteFactory(config)
-        return@withContext try {
-            val session = remote.authenticate()
+        syncMutex.withLock {
+            try {
+                val playlists = playlistDao.observeAll().first()
+                    .filter { it.origin != PlaylistOrigin.MSTREAM }
+                val pending = loadPendingSyncIdsLocked()
+                pending.addAll(playlists.map { it.id })
+                savePendingSyncIdsLocked(pending)
+                val remote = remoteFactory(config)
+                val session = remote.authenticate()
+                var playlistsSynced = 0
+                var tracksUploaded = 0
+                val failures = mutableListOf<String>()
+                for (playlist in playlists) {
+                    when (val outcome = syncPlaylistWith(config, remote, playlist.id, session.vpaths)) {
+                        is MStreamSyncOutcome.Success -> {
+                            playlistsSynced++
+                            tracksUploaded += outcome.uploadedTracks
+                            removePendingLocked(playlist.id)
+                        }
+                        is MStreamSyncOutcome.Failed -> failures += "${playlist.name}: ${outcome.message}"
+                        MStreamSyncOutcome.Disabled -> Unit
+                    }
+                }
+                MStreamBatchSyncResult(
+                    playlistsSynced = playlistsSynced,
+                    tracksUploaded = tracksUploaded,
+                    failures = failures,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MStreamException) {
+                MStreamBatchSyncResult(failures = listOf(e.userMessage()))
+            } catch (e: Exception) {
+                Timber.w(e, "MStreamSyncManager.syncAllPlaylists: FAILED")
+                MStreamBatchSyncResult(failures = listOf(e.message ?: "mStream sync failed."))
+            }
+        }
+    }
+
+    override suspend fun enqueuePlaylistSync(playlistId: String) = withContext(ioDispatcher) {
+        if (playlistId.isBlank()) return@withContext
+        val config = loadConfig() ?: return@withContext
+        if (!config.enabled) return@withContext
+        syncMutex.withLock { addPendingLocked(playlistId) }
+    }
+
+    override suspend fun enqueueAllPlaylistsSync() = withContext(ioDispatcher) {
+        // Called right when the user enables sync; intentionally does not require
+        // the enabled flag to be written first so the queue survives a crash
+        // between the two writes.
+        loadConfig() ?: return@withContext
+        syncMutex.withLock {
+            val ids = playlistDao.observeAll().first()
+                .filter { it.origin != PlaylistOrigin.MSTREAM }
+                .map { it.id }
+            if (ids.isEmpty()) return@withLock
+            val pending = loadPendingSyncIdsLocked()
+            pending.addAll(ids)
+            savePendingSyncIdsLocked(pending)
+        }
+    }
+
+    override suspend fun clearPendingSync() = withContext(ioDispatcher) {
+        backgroundSyncJob?.cancel()
+        backgroundSyncJob = null
+        settings.setMStreamPendingSyncPlaylistIds(emptyList())
+    }
+
+    override suspend fun resumePendingSync(): MStreamBatchSyncResult = withContext(ioDispatcher) {
+        syncMutex.withLock {
+            val pending = loadPendingSyncIdsLocked()
+            if (pending.isEmpty()) return@withContext MStreamBatchSyncResult()
+            val config = loadConfig()
+            if (config == null || !config.enabled) return@withContext MStreamBatchSyncResult()
+            val remote = remoteFactory(config)
+            val session = try {
+                remote.authenticate()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MStreamException) {
+                return@withContext MStreamBatchSyncResult(failures = listOf(e.userMessage()))
+            } catch (e: Exception) {
+                Timber.w(e, "MStreamSyncManager.resumePendingSync: auth FAILED")
+                return@withContext MStreamBatchSyncResult(
+                    failures = listOf(e.message ?: "mStream sync failed."),
+                )
+            }
             var playlistsSynced = 0
             var tracksUploaded = 0
             val failures = mutableListOf<String>()
-            val playlists = playlistDao.observeAll().first()
-            for (playlist in playlists) {
-                if (playlist.origin == PlaylistOrigin.MSTREAM) continue
-                when (val outcome = syncPlaylistWith(config, remote, playlist.id, session.vpaths)) {
+            for (playlistId in pending.toList()) {
+                val playlist = playlistDao.getById(playlistId)
+                if (playlist == null) {
+                    removePendingLocked(playlistId)
+                    continue
+                }
+                val songs = songDao.getSongsForPlaylist(playlistId)
+                if (songs.any { it.status == SongStatus.QUEUED || it.status == SongStatus.DOWNLOADING }) {
+                    // An active download run will queue/complete the sync when it ends.
+                    Timber.i("MStreamSyncManager.resumePendingSync: deferring %s (download active)", playlistId)
+                    continue
+                }
+                when (val outcome = syncPlaylistWith(config, remote, playlistId, session.vpaths)) {
                     is MStreamSyncOutcome.Success -> {
                         playlistsSynced++
                         tracksUploaded += outcome.uploadedTracks
+                        removePendingLocked(playlistId)
                     }
                     is MStreamSyncOutcome.Failed -> failures += "${playlist.name}: ${outcome.message}"
                     MStreamSyncOutcome.Disabled -> Unit
@@ -169,14 +299,73 @@ class MStreamSyncManager(
                 tracksUploaded = tracksUploaded,
                 failures = failures,
             )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: MStreamException) {
-            MStreamBatchSyncResult(failures = listOf(e.userMessage()))
-        } catch (e: Exception) {
-            Timber.w(e, "MStreamSyncManager.syncAllPlaylists: FAILED")
-            MStreamBatchSyncResult(failures = listOf(e.message ?: "mStream sync failed."))
         }
+    }
+
+    override fun startPendingSyncInBackground() {
+        if (backgroundSyncJob?.isActive == true) return
+        backgroundSyncJob = backgroundScope.launch {
+            try {
+                val result = resumePendingSync()
+                if (result.failures.isNotEmpty()) {
+                    Timber.w("MStreamSyncManager: background sync failures: %s", result.failures)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "MStreamSyncManager: background pending sync FAILED")
+            }
+        }
+    }
+
+    override suspend fun syncPendingPlaylist(playlistId: String): MStreamSyncOutcome? =
+        withContext(ioDispatcher) {
+            val config = loadConfig()
+            if (config == null || !config.enabled) return@withContext null
+            syncMutex.withLock {
+                if (playlistId !in loadPendingSyncIdsLocked()) return@withContext null
+                val outcome = runPlaylistSync(config, remoteFactory(config), playlistId)
+                if (outcome is MStreamSyncOutcome.Success) removePendingLocked(playlistId)
+                outcome
+            }
+        }
+
+    private suspend fun runPlaylistSync(
+        config: MStreamConfig,
+        remote: MStreamRemote,
+        playlistId: String,
+    ): MStreamSyncOutcome = try {
+        if (playlistDao.getById(playlistId) == null) {
+            removePendingLocked(playlistId)
+            MStreamSyncOutcome.Failed("Playlist not found.")
+        } else {
+            syncPlaylistWith(config, remote, playlistId)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: MStreamException) {
+        MStreamSyncOutcome.Failed(e.userMessage())
+    } catch (e: Exception) {
+        Timber.w(e, "MStreamSyncManager.syncPlaylist: FAILED")
+        MStreamSyncOutcome.Failed(e.message ?: "mStream sync failed.")
+    }
+
+    private suspend fun loadPendingSyncIdsLocked(): LinkedHashSet<String> =
+        LinkedHashSet(settings.getMStreamPendingSyncPlaylistIds())
+
+    private suspend fun savePendingSyncIdsLocked(ids: Collection<String>) {
+        settings.setMStreamPendingSyncPlaylistIds(ids)
+    }
+
+    private suspend fun addPendingLocked(playlistId: String) {
+        if (playlistId.isBlank()) return
+        val pending = loadPendingSyncIdsLocked()
+        if (pending.add(playlistId)) savePendingSyncIdsLocked(pending)
+    }
+
+    private suspend fun removePendingLocked(playlistId: String) {
+        val pending = loadPendingSyncIdsLocked()
+        if (pending.remove(playlistId)) savePendingSyncIdsLocked(pending)
     }
 
     override suspend fun listPlaylists(): List<MStreamServerPlaylistInfo> = withContext(ioDispatcher) {
@@ -388,6 +577,12 @@ class MStreamSyncManager(
             "Configure the mStream server URL, username, and password in Settings.",
         )
 
+    private data class PendingProbe(
+        val filePath: String,
+        val fingerprint: MStreamTrackFingerprint,
+        val file: File,
+    )
+
     private suspend fun syncPlaylistWith(
         config: MStreamConfig,
         remote: MStreamRemote,
@@ -414,6 +609,8 @@ class MStreamSyncManager(
             val previousSongs = previousSidecar?.songs.orEmpty().entries.associate { (path, song) ->
                 normalizeServerPath(path) to song
             }
+            val uploads = ArrayList<File>()
+            val legacyProbes = ArrayList<PendingProbe>()
             for (song in songs) {
                 val existingRaw = song.mstreamFilepath?.takeIf { it.isNotBlank() }
                 val existingPath = existingRaw?.let(::normalizeServerPath)
@@ -436,28 +633,21 @@ class MStreamSyncManager(
                         prior.sha256 != null &&
                         prior.fileSize == fingerprint.fileSize &&
                         prior.sha256 == fingerprint.sha256
-                    // A brand-new track with no manifest entry can never be
-                    // skipped, so avoid spending even a HEAD request on it.
-                    val serverState = if (!existingInFolder && prior == null) {
-                        ServerFileState.Missing
-                    } else {
-                        val probe = probeServerFile(remote, candidatePath)
-                        when {
-                            probe == null -> ServerFileState.Unknown
-                            !probe.exists -> ServerFileState.Missing
-                            probe.size != null && probe.size != fingerprint.fileSize ->
-                                ServerFileState.SizeMismatch
-                            else -> ServerFileState.Present
-                        }
-                    }
-                    val canSkip = when (serverState) {
-                        ServerFileState.Present, ServerFileState.Unknown ->
-                            priorMatches || (existingInFolder && prior?.sha256 == null)
-                        ServerFileState.Missing, ServerFileState.SizeMismatch -> false
-                    }
-                    if (!canSkip) {
-                        remote.uploadAudio(localFile, virtualDirectory)
-                        uploaded++
+                    when {
+                        // Manifest already confirms this exact local file was
+                        // uploaded: trust it instead of spending a HEAD request
+                        // per track on every sync.
+                        priorMatches -> Unit
+                        // Brand-new track with no manifest entry cannot exist on
+                        // the server yet.
+                        !existingInFolder && prior == null -> uploads.add(localFile)
+                        // Legacy rows without a fingerprint need one probe to
+                        // decide whether the server already has the file.
+                        prior?.sha256 == null -> legacyProbes.add(
+                            PendingProbe(candidatePath, fingerprint, localFile),
+                        )
+                        // Local content changed since the last sync.
+                        else -> uploads.add(localFile)
                     }
                 } else {
                     previousSongs[candidatePath]?.toFingerprint()?.let { fingerprints[song.id] = it }
@@ -466,6 +656,41 @@ class MStreamSyncManager(
                 resolvedPaths[song.id] = candidatePath
                 serverPaths.add(candidatePath)
                 if (existingRaw != candidatePath) changedDbPaths.add(song.id to candidatePath)
+            }
+
+            if (legacyProbes.isNotEmpty()) {
+                val probeResults = coroutineScope {
+                    val semaphore = Semaphore(MAX_PROBE_CONCURRENCY)
+                    legacyProbes
+                        .map { it.filePath }
+                        .distinct()
+                        .map { path ->
+                            async {
+                                semaphore.withPermit {
+                                    path to probeServerFile(remote, path)
+                                }
+                            }
+                        }
+                        .awaitAll()
+                        .toMap()
+                }
+                for (probe in legacyProbes) {
+                    val result = probeResults[probe.filePath]
+                    val serverState = when {
+                        result == null -> ServerFileState.Unknown
+                        !result.exists -> ServerFileState.Missing
+                        result.size != null && result.size != probe.fingerprint.fileSize ->
+                            ServerFileState.SizeMismatch
+                        else -> ServerFileState.Present
+                    }
+                    val canSkip = serverState == ServerFileState.Present ||
+                        serverState == ServerFileState.Unknown
+                    if (!canSkip) uploads.add(probe.file)
+                }
+            }
+            for (file in uploads) {
+                remote.uploadAudio(file, virtualDirectory)
+                uploaded++
             }
 
             val oldName = playlist.mstreamPlaylistName?.takeIf { it.isNotBlank() }
@@ -718,5 +943,6 @@ class MStreamSyncManager(
     }
     private companion object {
         const val MAX_PLAYLIST_FOLDER_LENGTH = 80
+        const val MAX_PROBE_CONCURRENCY = 8
     }
 }

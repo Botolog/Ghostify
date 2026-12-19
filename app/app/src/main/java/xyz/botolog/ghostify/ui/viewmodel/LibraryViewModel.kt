@@ -143,6 +143,10 @@ class LibraryViewModel(
             }
             try {
                 val result = controller.prepareRestorePlaylist(name)
+                // Restored tracks whose server audio was missing fall back to the
+                // regular downloader; queue a sync so they get uploaded once downloads finish.
+                runCatching { controller.enqueuePlaylistSync(result.playlistId) }
+                    .onFailure { Timber.w(it, "LibraryViewModel.restoreServerPlaylist: mStream enqueue failed") }
                 downloads.downloadAll(result.playlistId)
                 _state.update {
                     it.copy(

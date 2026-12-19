@@ -432,4 +432,22 @@ class SettingsRepositoryTest {
         coEvery { settingDao.getValue(SettingsRepository.KEY_MSTREAM_LIBRARY) } returns "Music"
         assertEquals("Music", repository.getMStreamLibrary())
     }
+    @Test
+    fun pendingMStreamSyncPlaylistIds_roundTripDeduplicatedAndTrimmed() = runTest {
+        val stored = mutableMapOf<String, String?>()
+        coEvery { settingDao.upsert(any()) } answers {
+            val entity = firstArg<SettingEntity>()
+            stored[entity.key] = entity.value
+        }
+        coEvery { settingDao.getValue(any()) } answers { stored[firstArg()] }
+
+        repository.setMStreamPendingSyncPlaylistIds(listOf(" p2 ", "p1", "p2", ""))
+
+        assertEquals(listOf("p2", "p1"), repository.getMStreamPendingSyncPlaylistIds())
+        assertEquals("p2\np1", stored[SettingsRepository.KEY_MSTREAM_PENDING_SYNC])
+
+        repository.setMStreamPendingSyncPlaylistIds(emptyList())
+        assertTrue(repository.getMStreamPendingSyncPlaylistIds().isEmpty())
+    }
+
 }
