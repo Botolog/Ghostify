@@ -5,6 +5,7 @@ package xyz.botolog.ghostify.ui.player
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -16,7 +17,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
@@ -72,6 +72,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -93,6 +94,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
@@ -128,6 +130,7 @@ import xyz.botolog.ghostify.ui.contract.PlayerContract.SongMetadataUpdateResult
 import xyz.botolog.ghostify.ui.model.FullPlayerLayout
 import xyz.botolog.ghostify.ui.model.NowPlaying
 import xyz.botolog.ghostify.ui.util.DurationFormat
+import xyz.botolog.ghostify.ui.util.coverImageModel
 
 // ── Dimensions ────────────────────────────────────────────────────────
 private val ARTWORK_HEIGHT = 280.dp
@@ -628,8 +631,11 @@ private fun SuperCompactPlayerContent(
     onQueueClick: () -> Unit,
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
+        val coverQueue = rememberCoverQueue(state)
         SwipeableCoverArt(
-            coverUrl = state.nowPlaying?.coverUrl,
+            tracks = coverQueue.tracks,
+            currentIndex = coverQueue.currentIndex,
+            currentFallbackCover = state.nowPlaying?.coverUrl,
             onSwipeLeft = contract::next,
             onSwipeRight = contract::previousTrack,
             onSwipeDown = onBack,
@@ -820,7 +826,6 @@ private fun SuperCompactTransportRow(
  */
 @Composable
 private fun CompactCoverArea(
-    coverUrl: Any?,
     state: PlayerUiState,
     contract: PlayerContract,
     onSwipeLeft: () -> Unit,
@@ -836,9 +841,13 @@ private fun CompactCoverArea(
         overlay = overlay.reduce(CompactOverlayEvent.AUTO_HIDE_ELAPSED)
     }
 
+    val coverQueue = rememberCoverQueue(state)
+
     Box(modifier = modifier.fillMaxWidth().aspectRatio(1f)) {
         SwipeableCoverArt(
-            coverUrl = coverUrl,
+            tracks = coverQueue.tracks,
+            currentIndex = coverQueue.currentIndex,
+            currentFallbackCover = state.nowPlaying?.coverUrl,
             onSwipeLeft = onSwipeLeft,
             onSwipeRight = onSwipeRight,
             onSwipeDown = onSwipeDown,
@@ -846,23 +855,26 @@ private fun CompactCoverArea(
             square = false,
             onTap = { overlay = overlay.reduce(CompactOverlayEvent.COVER_TAP) },
             onDoubleTap = contract::togglePlay,
+            // The overlay lives inside the cover page, so the scrim and controls travel
+            // with the artwork while it is dragged instead of staying pinned in place.
+            pageOverlay = {
+                AnimatedVisibility(
+                    visible = overlay.visible,
+                    enter = fadeIn(tween(COMPACT_OVERLAY_FADE_MS)),
+                    exit = fadeOut(tween(COMPACT_OVERLAY_FADE_MS)),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    CompactCoverControls(
+                        state = state,
+                        contract = contract,
+                        onControlInteraction = {
+                            overlay = overlay.reduce(CompactOverlayEvent.CONTROL_INTERACTION)
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            },
         )
-
-        AnimatedVisibility(
-            visible = overlay.visible,
-            enter = fadeIn(tween(COMPACT_OVERLAY_FADE_MS)),
-            exit = fadeOut(tween(COMPACT_OVERLAY_FADE_MS)),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            CompactCoverControls(
-                state = state,
-                contract = contract,
-                onControlInteraction = {
-                    overlay = overlay.reduce(CompactOverlayEvent.CONTROL_INTERACTION)
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
     }
 }
 
@@ -981,6 +993,7 @@ private fun PortraitPlayerContent(
     onQueueClick: () -> Unit,
     controlsOnCover: Boolean = false,
 ) {
+    val coverQueue = rememberCoverQueue(state)
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1030,7 +1043,6 @@ private fun PortraitPlayerContent(
         ) {
             if (controlsOnCover) {
                 CompactCoverArea(
-                    coverUrl = state.nowPlaying?.coverUrl,
                     state = state,
                     contract = contract,
                     onSwipeLeft = contract::next,
@@ -1039,7 +1051,9 @@ private fun PortraitPlayerContent(
                 )
             } else {
                 SwipeableCoverArt(
-                    coverUrl = state.nowPlaying?.coverUrl,
+                    tracks = coverQueue.tracks,
+                    currentIndex = coverQueue.currentIndex,
+                    currentFallbackCover = state.nowPlaying?.coverUrl,
                     onSwipeLeft = contract::next,
                     onSwipeRight = contract::previousTrack,
                     onSwipeDown = onBack,
@@ -1248,6 +1262,7 @@ private fun ControlsPanel(
     showTopBar: Boolean = false,
     controlsOnCover: Boolean = false,
 ) {
+    val coverQueue = rememberCoverQueue(state)
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1277,7 +1292,6 @@ private fun ControlsPanel(
             ) {
                 if (controlsOnCover) {
                     CompactCoverArea(
-                        coverUrl = state.nowPlaying?.coverUrl,
                         state = state,
                         contract = contract,
                         onSwipeLeft = contract::next,
@@ -1286,7 +1300,9 @@ private fun ControlsPanel(
                     )
                 } else {
                     SwipeableCoverArt(
-                        coverUrl = state.nowPlaying?.coverUrl,
+                        tracks = coverQueue.tracks,
+                        currentIndex = coverQueue.currentIndex,
+                        currentFallbackCover = state.nowPlaying?.coverUrl,
                         onSwipeLeft = contract::next,
                         onSwipeRight = contract::previousTrack,
                         onSwipeDown = { },
@@ -1562,9 +1578,126 @@ private suspend fun PointerInputScope.detectCoverTaps(
 private val EmptyCoverGrayscaleFilter =
     ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
 
+/** Milliseconds the cover slide takes to commit or snap back after release. */
+private const val COVER_SWIPE_ANIMATION_MS = 220
+
+/** Gap between adjacent cover pages in the rolling window. */
+private val COVER_PAGE_SPACING = 24.dp
+
+/** Safety net that releases a committed swipe if the player never reports the track change. */
+private const val COVER_PENDING_TIMEOUT_MS = 1_000L
+
+private enum class CoverDragAxis { NONE, HORIZONTAL, VERTICAL }
+
+/** Where a cover page sits in the rolling window. */
+private enum class CoverPageRole { PREVIOUS, CURRENT, NEXT }
+
+/**
+ * A track the cover carousel can render, described by where its artwork comes from rather
+ * than by a decoded image: the filesystem existence check happens lazily only for the few
+ * pages currently on screen, never for the whole queue on every track change.
+ */
+internal data class CoverTrack(
+    val key: String,
+    val localPath: String?,
+    val remoteUrl: String?,
+)
+
+/** The ordered queue of cover pages and the player's current index in it. */
+internal data class CoverQueue(
+    val tracks: List<CoverTrack>,
+    val currentIndex: Int,
+)
+
+/** One keyed page of the rolling cover window. */
+private data class CoverPageSpec(
+    val track: CoverTrack,
+    val role: CoverPageRole,
+)
+
+@Composable
+private fun rememberCoverQueue(state: PlayerUiState): CoverQueue {
+    val queue = state.queue
+    val nowPlaying = state.nowPlaying
+    val tracks = if (queue.isNotEmpty()) {
+        remember(queue) {
+            queue.mapIndexed { index, item ->
+                CoverTrack(
+                    key = item.songId.ifEmpty { "queue-$index" },
+                    localPath = item.coverArtLocalPath,
+                    remoteUrl = item.coverUrl,
+                )
+            }
+        }
+    } else {
+        listOfNotNull(
+            nowPlaying?.let { track ->
+                CoverTrack(
+                    key = track.id.ifEmpty { "now-playing" },
+                    localPath = null,
+                    remoteUrl = track.coverUrl as? String,
+                )
+            },
+        )
+    }
+    val currentIndex = if (queue.isNotEmpty()) {
+        remember(queue) { queue.indexOfFirst { it.isCurrent }.coerceAtLeast(0) }
+    } else {
+        0
+    }
+    return CoverQueue(tracks = tracks, currentIndex = currentIndex)
+}
+
+/** One page of the cover carousel: the artwork (or empty-track SVG) plus the optional overlay. */
+@Composable
+private fun CoverArtPage(
+    track: CoverTrack,
+    fallbackCover: Any?,
+    artSizePx: Int,
+    shape: Shape,
+    modifier: Modifier = Modifier,
+    overlay: (@Composable () -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val coverUrl = remember(track.localPath, track.remoteUrl, fallbackCover) {
+        coverImageModel(track.localPath, track.remoteUrl) ?: fallbackCover
+    }
+    val emptyCoverRequest =
+        remember(context, artSizePx) {
+            ImageRequest.Builder(context).data(EMPTY_COVER_ASSET_URI).size(artSizePx).build()
+        }
+    val coverRequest =
+        remember(context, coverUrl, artSizePx) {
+            ImageRequest.Builder(context).data(coverUrl).size(artSizePx).build()
+        }
+    Box(modifier = modifier.clip(shape)) {
+        if (hasCoverArt(coverUrl)) {
+            AsyncImage(
+                model = coverRequest,
+                contentDescription = "Album art",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
+        } else {
+            AsyncImage(
+                model = emptyCoverRequest,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+                colorFilter = EmptyCoverGrayscaleFilter,
+            )
+        }
+        if (overlay != null) {
+            overlay()
+        }
+    }
+}
+
 @Composable
 private fun SwipeableCoverArt(
-    coverUrl: Any?,
+    tracks: List<CoverTrack>,
+    currentIndex: Int,
+    currentFallbackCover: Any?,
     onSwipeLeft: () -> Unit,
     onSwipeRight: () -> Unit,
     onSwipeDown: () -> Unit,
@@ -1574,46 +1707,198 @@ private fun SwipeableCoverArt(
     shape: Shape = RoundedCornerShape(20.dp),
     onTap: (() -> Unit)? = null,
     onDoubleTap: (() -> Unit)? = null,
+    pageOverlay: (@Composable () -> Unit)? = null,
 ) {
-    var dragOffsetX by remember { mutableFloatStateOf(0f) }
-    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var containerWidthPx by remember { mutableIntStateOf(0) }
+    val pageSpacingPx = with(LocalDensity.current) { COVER_PAGE_SPACING.roundToPx() }
+    val pageStridePx = containerWidthPx + pageSpacingPx
+
+    // Rapid swipes move the carousel optimistically before the player state catches up:
+    // optimisticKey is the track the user has already swiped to, and the visible index is
+    // looked up by that key in the full queue. Several swipes can therefore chain ahead of
+    // playback without waiting for an intermediate state emission.
+    val safeStateIndex = if (tracks.isEmpty()) 0 else currentIndex.coerceIn(0, tracks.lastIndex)
+    val stateKey = tracks.getOrNull(safeStateIndex)?.key
+    var optimisticKey by remember { mutableStateOf<String?>(null) }
+    val visualIndex = remember(tracks, safeStateIndex, optimisticKey) {
+        val optimisticIndex = optimisticKey
+            ?.let { key -> tracks.indexOfFirst { it.key == key } }
+            ?: -1
+        if (optimisticIndex >= 0) optimisticIndex else safeStateIndex
+    }
+
+    // Drop the optimistic position as soon as the player reports that track (or the queue
+    // no longer contains it); the safety timeout covers a transition that never arrives.
+    LaunchedEffect(stateKey, optimisticKey) {
+        if (optimisticKey != null && optimisticKey == stateKey) {
+            optimisticKey = null
+        }
+    }
+    LaunchedEffect(tracks, optimisticKey) {
+        if (optimisticKey != null && tracks.none { it.key == optimisticKey }) {
+            optimisticKey = null
+        }
+    }
+    LaunchedEffect(optimisticKey) {
+        if (optimisticKey != null) {
+            delay(COVER_PENDING_TIMEOUT_MS)
+            optimisticKey = null
+        }
+    }
 
     // Read through the current value rather than keying the pointer input on the callbacks, so
     // a position tick that hands us fresh lambdas cannot restart the gesture coroutine mid-tap.
     val currentOnTap by rememberUpdatedState(onTap)
     val currentOnDoubleTap by rememberUpdatedState(onDoubleTap)
+    val currentOnSwipeLeft by rememberUpdatedState(onSwipeLeft)
+    val currentOnSwipeRight by rememberUpdatedState(onSwipeRight)
+    val currentOnSwipeDown by rememberUpdatedState(onSwipeDown)
+    val currentTracks by rememberUpdatedState(tracks)
+    val currentVisualIndex by rememberUpdatedState(visualIndex)
+    val currentPageSpacing by rememberUpdatedState(pageSpacingPx)
 
     val gestureModifier = if (gesturesEnabled) {
         // The drag handler comes first so it consumes a swipe before the tap handler ever
         // looks at the same press, which is what keeps a swipe from reading as a tap.
         Modifier
             .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragEnd = {
-                        val absX = kotlin.math.abs(dragOffsetX)
-                        val absY = kotlin.math.abs(dragOffsetY)
-                        if (absX > SWIPE_THRESHOLD || absY > SWIPE_THRESHOLD) {
-                            if (absX > absY) {
-                                // Horizontal swipe dominates
-                                if (dragOffsetX > 0) onSwipeRight() else onSwipeLeft()
-                            } else {
-                                // Vertical swipe dominates
-                                onSwipeDown()
+                coroutineScope {
+                    var animationJob: Job? = null
+
+                    fun settleTo(target: Float) {
+                        animationJob?.cancel()
+                        animationJob = launch {
+                            animate(
+                                initialValue = offsetX,
+                                targetValue = target,
+                                animationSpec = tween(
+                                    durationMillis = COVER_SWIPE_ANIMATION_MS,
+                                    easing = FastOutSlowInEasing,
+                                ),
+                            ) { value, _ ->
+                                offsetX = value
                             }
                         }
-                        dragOffsetX = 0f
-                        dragOffsetY = 0f
-                    },
-                    onDragCancel = {
-                        dragOffsetX = 0f
-                        dragOffsetY = 0f
-                    },
-                    onDrag = { change, amount ->
-                        change.consume()
-                        dragOffsetX += amount.x
-                        dragOffsetY += amount.y
-                    },
-                )
+                    }
+
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(down.uptimeMillis, down.position)
+                        var axis = CoverDragAxis.NONE
+                        var dragStartOffset = 0f
+                        var dragDeltaX = 0f
+                        var lastY = down.position.y
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            // A control drawn on the cover (seek bar, button) consumes its own
+                            // gesture first; leave that drag alone instead of swiping the page.
+                            if (change.isConsumed) break
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            val pressed = change.pressed
+
+                            if (axis == CoverDragAxis.NONE && pressed) {
+                                val totalX = change.position.x - down.position.x
+                                val totalY = change.position.y - down.position.y
+                                val slop = viewConfiguration.touchSlop
+                                if (abs(totalX) > slop || abs(totalY) > slop) {
+                                    axis = if (abs(totalX) >= abs(totalY)) {
+                                        CoverDragAxis.HORIZONTAL
+                                    } else {
+                                        CoverDragAxis.VERTICAL
+                                    }
+                                    if (axis == CoverDragAxis.HORIZONTAL) {
+                                        animationJob?.cancel()
+                                        dragStartOffset = offsetX
+                                    }
+                                }
+                            }
+
+                            if (axis == CoverDragAxis.HORIZONTAL) {
+                                change.consume()
+                                dragDeltaX = change.position.x - down.position.x
+                                val desired = dragStartOffset + dragDeltaX
+                                val spacing = currentPageSpacing
+                                val tracksNow = currentTracks
+                                val indexNow = currentVisualIndex
+                                offsetX = clampCoverDragOffset(
+                                    offsetX = desired,
+                                    viewportWidthPx = containerWidthPx,
+                                    hasPrevious = indexNow > 0,
+                                    hasNext = indexNow < tracksNow.lastIndex,
+                                    pageSpacingPx = spacing,
+                                )
+                            } else if (axis == CoverDragAxis.VERTICAL) {
+                                change.consume()
+                                lastY = change.position.y
+                            }
+
+                            if (!pressed) break
+                        }
+
+                        when (axis) {
+                            CoverDragAxis.HORIZONTAL -> {
+                                val velocity = velocityTracker.calculateVelocity().x
+                                // Judge the gesture by how far the finger travelled, not by
+                                // the absolute page offset: during a fast follow-up swipe the
+                                // page can still be carrying the previous settle animation's
+                                // residual offset.
+                                val direction = coverSwipeTarget(
+                                    offsetX = dragDeltaX,
+                                    velocityX = velocity,
+                                    viewportWidthPx = containerWidthPx,
+                                )
+                                val tracksNow = currentTracks
+                                val indexNow = currentVisualIndex
+                                val targetTrack = when (direction) {
+                                    CoverSwipeDirection.NEXT -> tracksNow.getOrNull(indexNow + 1)
+                                    CoverSwipeDirection.PREVIOUS -> tracksNow.getOrNull(indexNow - 1)
+                                    null -> null
+                                }
+                                if (direction != null && targetTrack != null) {
+                                    val stride = containerWidthPx + currentPageSpacing
+                                    // Commit the move right away so rapid swipes keep chaining
+                                    // even while the previous page is still settling. Shifting
+                                    // the visual index and the offset together keeps every
+                                    // page at the same screen position; the offset then
+                                    // animates from the shifted value to zero so the new
+                                    // current cover glides into the centre.
+                                    val shiftedOffset =
+                                        if (direction == CoverSwipeDirection.NEXT) {
+                                            offsetX + stride
+                                        } else {
+                                            offsetX - stride
+                                        }
+                                    optimisticKey = targetTrack.key
+                                    offsetX = shiftedOffset
+                                    if (direction == CoverSwipeDirection.NEXT) {
+                                        currentOnSwipeLeft()
+                                    } else {
+                                        currentOnSwipeRight()
+                                    }
+                                    settleTo(0f)
+                                } else {
+                                    settleTo(0f)
+                                }
+                            }
+
+                            CoverDragAxis.VERTICAL -> {
+                                val velocityY = velocityTracker.calculateVelocity().y
+                                val verticalDistance = lastY - down.position.y
+                                if (abs(verticalDistance) > SWIPE_THRESHOLD ||
+                                    abs(velocityY) >= COVER_SWIPE_VELOCITY_THRESHOLD_PX_PER_SEC
+                                ) {
+                                    currentOnSwipeDown()
+                                }
+                            }
+
+                            CoverDragAxis.NONE -> Unit
+                        }
+                    }
+                }
             }
             .then(
                 if (onTap == null && onDoubleTap == null) {
@@ -1642,46 +1927,56 @@ private fun SwipeableCoverArt(
     // is width-bounded, while the super-compact full-bleed cover may be height-bounded.
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
-    val context = LocalContext.current
     val artSizePx = with(density) {
         val widthPx = configuration.screenWidthDp.dp.roundToPx()
         val heightPx = configuration.screenHeightDp.dp.roundToPx()
         (if (square) widthPx else maxOf(widthPx, heightPx)).coerceAtLeast(1)
     }
-    val emptyCoverRequest =
-        remember(context, artSizePx) {
-            ImageRequest.Builder(context).data(EMPTY_COVER_ASSET_URI).size(artSizePx).build()
+    val stridePxFloat = pageStridePx.toFloat()
+    val previousTrack = tracks.getOrNull(visualIndex - 1)
+    val nextTrack = tracks.getOrNull(visualIndex + 1)
+    val currentTrack = tracks.getOrNull(visualIndex)
+    // A flat, keyed page list keeps every track page alive across a commit and across the
+    // player state catching up: Compose moves the existing page (and its already-loaded
+    // Coil image) between roles instead of disposing it and decoding the artwork again.
+    val pages = buildList {
+        if (containerWidthPx > 0 && previousTrack != null) {
+            add(CoverPageSpec(track = previousTrack, role = CoverPageRole.PREVIOUS))
         }
-    val coverRequest =
-        remember(context, coverUrl, artSizePx) {
-            ImageRequest.Builder(context).data(coverUrl).size(artSizePx).build()
+        if (containerWidthPx > 0 && nextTrack != null) {
+            add(CoverPageSpec(track = nextTrack, role = CoverPageRole.NEXT))
         }
+        if (currentTrack != null) {
+            add(CoverPageSpec(track = currentTrack, role = CoverPageRole.CURRENT))
+        }
+    }
 
-    // Single cover layer: only one of the two is composed so the full-screen player never
-    // decodes a real cover and a grayscale SVG backdrop at the same time. The empty-track
-    // SVG renders grayscale (background-appropriate); the real cover is composed with NO
-    // filter and is preferred whenever artwork exists. Both share size/clip/ContentScale so
-    // they align exactly with no layout shift.
     Box(
         modifier = sizeModifier
             .clip(shape)
+            .onSizeChanged { containerWidthPx = it.width }
             .then(gestureModifier),
     ) {
-        if (hasCoverArt(coverUrl)) {
-            AsyncImage(
-                model = coverRequest,
-                contentDescription = "Album art",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
-        } else {
-            AsyncImage(
-                model = emptyCoverRequest,
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-                colorFilter = EmptyCoverGrayscaleFilter,
-            )
+        pages.forEach { page ->
+            key(page.track.key) {
+                CoverArtPage(
+                    track = page.track,
+                    fallbackCover =
+                        if (page.track.key == stateKey) currentFallbackCover else null,
+                    artSizePx = artSizePx,
+                    shape = shape,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            translationX = when (page.role) {
+                                CoverPageRole.PREVIOUS -> offsetX - stridePxFloat
+                                CoverPageRole.NEXT -> offsetX + stridePxFloat
+                                CoverPageRole.CURRENT -> offsetX
+                            }
+                        },
+                    overlay = pageOverlay,
+                )
+            }
         }
     }
 }
