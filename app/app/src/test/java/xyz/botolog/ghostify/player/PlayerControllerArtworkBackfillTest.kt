@@ -13,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -44,6 +46,7 @@ class PlayerControllerArtworkBackfillTest {
     private lateinit var exoPlayer: ExoPlayer
     private lateinit var controller: PlayerController
     private lateinit var controllerScope: CoroutineScope
+    private lateinit var scheduler: TestCoroutineScheduler
     private val uncaught = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
     private lateinit var mediaItems: MutableList<MediaItem>
     private var currentIndex = 0
@@ -118,8 +121,9 @@ class PlayerControllerArtworkBackfillTest {
     ) {
         uncaught.clear()
         timelineApplied = false
+        scheduler = TestCoroutineScheduler()
         controllerScope = CoroutineScope(
-            SupervisorJob() + Dispatchers.Unconfined + CoroutineExceptionHandler { _, e -> uncaught.add(e) },
+            SupervisorJob() + StandardTestDispatcher(scheduler) + CoroutineExceptionHandler { _, e -> uncaught.add(e) },
         )
         val persistence = mockk<PlayerStatePersistence>(relaxed = true)
         coEvery { persistence.load() } returns restore
@@ -147,6 +151,9 @@ class PlayerControllerArtworkBackfillTest {
         ) as PlayerController
         controller.startPlaybackService = {}
         if (coverProvider != null) controller.coverBytesProvider = coverProvider
+        // Start the queued `init` restore ONLY after the test seams are installed, so a fast
+        // release JVM can never reach the real `startForegroundPlayback()` during construction.
+        scheduler.runCurrent()
     }
 
     private fun ids() = listOf("song-0", "song-1", "song-2")
@@ -185,6 +192,10 @@ class PlayerControllerArtworkBackfillTest {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!predicate()) {
             if (System.currentTimeMillis() > deadline) throw AssertionError("timed out waiting for $what")
+            // Advance the test scheduler so the 250 ms position ticker (and any queued
+            // prefetch) runs while real IO threads finish their blocking work.
+            scheduler.advanceTimeBy(10)
+            scheduler.runCurrent()
             Thread.sleep(10)
         }
     }
