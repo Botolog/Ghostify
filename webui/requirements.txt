@@ -1,0 +1,28 @@
+# Runtime dependencies for the existing Ghostify Python backend when run on a
+# desktop. The app's vendored packages (spotdl, spotapi, SpotipyFree,
+# rapidfuzz shim) are loaded directly from app/app/ by webui/backend.py.
+beautifulsoup4<5,>=4.12.3
+mutagen<2,>=1.47.0
+platformdirs<5,>=4.3.6
+pykakasi<3,>=2.3.0
+python-slugify[unidecode]<9,>=8.0.4
+rapidfuzz<4,>=3.10.1
+requests<3,>=2.32.3
+rich<14,>=13.9.4
+soundcloud-v2<2,>=1.6.0
+spotipy<3,>=2.26.0
+syncedlyrics<2,>=1.0.1
+yt-dlp<2027,>=2026.07.04
+ytmusicapi<2,>=1.12.1
+pyotp>=2.9.0
+# Rigid lyric aligner inference (webui/rigid_aligner.py)
+numpy
+scipy
+librosa
+soundfile
+onnxruntime
+
+# AI lyric timing GPU worker (webui/asr_pipeline.py) is NOT run from this venv.
+# It is launched as a subprocess with ~/global/bin/python (override with
+# GHOSTIFY_ASR_PYTHON), which must provide torch, transformers,
+# audio-separator, demucs, librosa, soundfile, numpy and GPU support.

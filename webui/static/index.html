@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ghostify Web</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M9 18V5l11-2v13"></path>
+            <circle cx="6" cy="18" r="3"></circle>
+            <circle cx="17" cy="16" r="3"></circle>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">Ghostify</div>
+          <div class="brand-sub">local web player</div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Main navigation">
+        <button class="nav-btn active" data-view="library">
+          <span class="nav-icon">▤</span> Library
+        </button>
+        <button class="nav-btn" data-view="align">
+          <span class="nav-icon">◎</span> Align Dataset
+        </button>
+        <button class="nav-btn" data-view="auto-align">
+          <span class="nav-icon">⚡</span> Auto alignment
+        </button>
+        <button class="nav-btn" data-view="search">
+          <span class="nav-icon">⌕</span> Search
+        </button>
+        <button class="nav-btn" data-view="settings">
+          <span class="nav-icon">⚙</span> Settings
+        </button>
+      </nav>
+
+      <div class="sidebar-spacer"></div>
+
+      <div class="sidebar-queue-card" id="sidebar-queue-card" title="Open download queue">
+        <div class="sidebar-queue-title">
+          <span>Download queue</span>
+          <span id="sidebar-queue-count" class="pill">0</span>
+        </div>
+        <div id="sidebar-queue-text" class="muted small">Idle</div>
+        <div class="progress-track small-track">
+          <div id="sidebar-queue-progress" class="progress-fill" style="width:0%"></div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main" id="main">
+      <!-- Library -->
+      <section id="view-library" class="view">
+        <div class="view-head">
+          <div>
+            <h1>Your Library</h1>
+            <p class="muted">Paste a public Spotify or YouTube playlist link to save and download it.</p>
+          </div>
+        </div>
+
+        <form id="add-playlist-form" class="add-card">
+          <div class="add-row">
+            <input id="add-url-input" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="https://open.spotify.com/playlist/… or https://www.youtube.com/playlist?list=…">
+            <button type="submit" class="btn primary" id="preview-btn">Preview</button>
+          </div>
+          <div id="preview-panel" class="preview-panel hidden"></div>
+        </form>
+
+        <div id="library-loading" class="empty-state hidden">Loading library…</div>
+        <div id="library-empty" class="empty-state hidden">
+          <div class="empty-icon">♪</div>
+          <h3>No playlists yet</h3>
+          <p class="muted">Add a public Spotify or YouTube playlist above to get started.</p>
+        </div>
+        <div id="playlist-grid" class="card-grid"></div>
+      </section>
+
+      <!-- Playlist detail -->
+      <section id="view-playlist" class="view hidden">
+        <button class="back-btn" id="playlist-back">← Back to library</button>
+        <div id="playlist-header" class="playlist-header"></div>
+        <div id="playlist-toolbar" class="toolbar"></div>
+        <div id="playlist-notice" class="notice hidden"></div>
+        <div id="track-list" class="track-list"></div>
+      </section>
+
+      <!-- Search -->
+      <section id="view-search" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>Search library</h1>
+            <p class="muted">Find saved playlists and tracks by title, artist, or album.</p>
+          </div>
+        </div>
+        <form id="search-form" class="add-card">
+          <div class="add-row">
+            <input id="search-input" type="search" autocomplete="off" placeholder="Search your saved library…">
+            <button type="submit" class="btn primary">Search</button>
+          </div>
+        </form>
+        <div id="search-results"></div>
+      </section>
+
+      <!-- Align Dataset -->
+      <section id="view-align" class="view hidden">
+        <div class="align-topbar">
+          <div>
+            <h1>Align Dataset</h1>
+            <div id="align-stats" class="align-stats">Loading library…</div>
+          </div>
+          <div class="align-top-actions">
+            <button id="align-refresh-btn" class="btn small">↻ Refresh library</button>
+            <button id="align-fetch-missing-btn" class="btn small">Fetch missing lyrics</button>
+            <button id="align-session-export-btn" class="btn small">⤓ Save session</button>
+            <button id="align-session-import-btn" class="btn small">⤒ Import session</button>
+            <input id="align-session-import-input" type="file" accept=".jsonl,.ndjson,.json" class="hidden">
+            <button id="align-export-btn" class="btn small primary">⤓ Dataset JSONL</button>
+            <button id="align-reset-rejected-btn" class="btn small ghost">Re-enable rejected</button>
+          </div>
+        </div>
+
+        <div class="asr-bar" id="asr-bar">
+          <div class="asr-bar-info">
+            <div class="asr-bar-title">
+              <strong>AI lyric timing</strong>
+              <span class="asr-badge gpu">GPU</span>
+              <span class="muted small" title="htdemucs vocal separation once → Cohere 2.0 nano + Cohere 2.0 word timestamps side by side → online lyric line layout">htdemucs → Cohere 2.0 nano + 2.0 words → online lyric lines</span>
+            </div>
+            <div id="asr-progress-text" class="muted small asr-progress-text">Idle — no generation queued.</div>
+            <div class="asr-progress-track"><div id="asr-progress-fill" class="asr-progress-fill"></div></div>
+          </div>
+          <div class="asr-bar-actions">
+            <select id="asr-language" class="asr-language" title="Transcription language" aria-label="Transcription language">
+              <option value="auto">Auto language</option>
+              <option value="en">English</option>
+              <option value="ja">Japanese</option>
+              <option value="ko">Korean</option>
+              <option value="zh">Chinese</option>
+              <option value="es">Spanish</option>
+              <option value="fr">French</option>
+              <option value="de">German</option>
+              <option value="it">Italian</option>
+              <option value="pt">Portuguese</option>
+              <option value="nl">Dutch</option>
+              <option value="pl">Polish</option>
+              <option value="ar">Arabic</option>
+              <option value="el">Greek</option>
+              <option value="vi">Vietnamese</option>
+            </select>
+            <button id="asr-generate-current-btn" class="btn small accent-outline" title="Generate timed lyrics for the current song">✨ Generate this song</button>
+            <button id="asr-generate-all-btn" class="btn small" title="Queue every downloaded song without a generated result">✨ Generate all downloaded</button>
+            <button id="asr-inspect-btn" class="btn small ghost" title="Inspect generated lyrics, word timings and formatting">🔍 Inspect</button>
+            <button id="asr-pause-btn" class="btn small ghost" title="Pause the generation queue after the current song">Pause</button>
+            <button id="asr-clear-btn" class="btn small ghost" title="Remove queued songs that are not running">Clear pending</button>
+          </div>
+        </div>
+
+        <div class="align-grid">
+          <div class="align-player-pane">
+            <div class="align-song-head">
+              <div id="align-cover-wrap" class="align-cover-wrap"><div class="align-cover placeholder">♪</div></div>
+              <div class="align-song-meta">
+                <div id="align-song-title" class="align-song-title">Loading…</div>
+                <div id="align-song-artist" class="align-song-artist muted">Preparing random song</div>
+                <div id="align-song-sub" class="align-song-sub muted"></div>
+              </div>
+            </div>
+
+            <div class="align-progress-row">
+              <span id="align-time" class="time">0:00</span>
+              <input id="align-seek" class="seek align-seek" type="range" min="0" max="1000" value="0" step="1">
+              <span id="align-duration" class="time">0:00</span>
+            </div>
+
+            <div class="align-transport">
+              <button id="align-replay-btn" class="btn small">⏮ First lyric</button>
+              <button id="align-back-btn" class="btn small">−5s</button>
+              <button id="align-play-btn" class="btn primary align-play-btn">▶ Play</button>
+              <button id="align-fwd-btn" class="btn small">+5s</button>
+              <button id="align-loop-btn" class="btn small">⟲ Loop first lines</button>
+              <button id="align-rigid-btn" class="btn small accent-outline" title="Run your rigid aligner model on this song (G)">⚡ Rigid Align</button>
+            </div>
+
+            <div class="align-offset-box">
+              <div class="align-offset-header">
+                <span class="muted small">Lyrics shift (ms)</span>
+                <input id="align-offset-value" class="align-offset-value align-offset-input" type="number" step="10" value="0" aria-label="Lyrics shift in milliseconds" title="Lyrics shift in milliseconds">
+              </div>
+              <div class="align-offset-buttons">
+                <button class="btn small" data-align-offset="-500" title="Shift lyrics earlier by 500 ms">−500</button>
+                <button class="btn small" data-align-offset="-100" title="Shift lyrics earlier by 100 ms">−100</button>
+                <button class="btn small" data-align-offset="-50" title="Shift lyrics earlier by 50 ms">−50</button>
+                <button class="btn small" data-align-offset="-10" title="Shift lyrics earlier by 10 ms">−10</button>
+                <button class="btn tiny ghost align-offset-reset" data-align-offset-reset="1" title="Reset shift to 0">0</button>
+                <button class="btn small" data-align-offset="10" title="Shift lyrics later by 10 ms">+10</button>
+                <button class="btn small" data-align-offset="50" title="Shift lyrics later by 50 ms">+50</button>
+                <button class="btn small" data-align-offset="100" title="Shift lyrics later by 100 ms">+100</button>
+                <button class="btn small" data-align-offset="500" title="Shift lyrics later by 500 ms">+500</button>
+              </div>
+              <div id="align-offset-hint" class="muted small align-offset-hint">[ / ] shift ±50 ms · Shift + [ / ] shift ±10 ms · lyrics start at first timed line.</div>
+            </div>
+
+            <div class="align-actions">
+              <div class="align-reject-row">
+                <select id="align-reject-reason" title="Reason for rejecting">
+                  <option value="wrong_match">Wrong match / version</option>
+                  <option value="wrong_lyrics">Wrong lyrics</option>
+                  <option value="no_lyrics">No lyrics</option>
+                  <option value="not_synced">Cannot sync / badly unsynced</option>
+                  <option value="bad_audio">Bad audio</option>
+                  <option value="other">Other</option>
+                </select>
+                <button id="align-reject-btn" class="btn danger">✕ Reject (R)</button>
+              </div>
+              <button id="align-approve-btn" class="btn primary align-approve-btn">✓ Approve &amp; Next (A)</button>
+            </div>
+
+            <div id="align-status-message" class="align-status-message muted small"></div>
+
+            <div class="align-shortcuts">
+              <span><kbd>Space</kbd> play/pause</span>
+              <span><kbd>←</kbd>/<kbd>→</kbd> ±2s</span>
+              <span><kbd>Shift</kbd>+<kbd>←</kbd>/<kbd>→</kbd> ±10s</span>
+              <span><kbd>[</kbd>/<kbd>]</kbd> ±50ms</span>
+              <span><kbd>.</kbd>/<kbd>,</kbd> ±10ms</span>
+              <span><kbd>L</kbd> loop first lines</span>
+              <span><kbd>G</kbd> rigid align</span>
+              <span><kbd>S</kbd> start at first lyric</span>
+              <span><kbd>A</kbd> approve</span>
+              <span><kbd>R</kbd> reject</span>
+            </div>
+          </div>
+
+          <div class="align-lyrics-pane">
+            <div class="align-lyrics-head">
+              <span id="align-lyrics-status" class="muted small">Lyrics</span>
+              <button id="align-retry-lyrics-btn" class="btn tiny ghost hidden">Retry lyrics fetch</button>
+            </div>
+            <div id="align-lyrics-display" class="align-lyrics-display">
+              <div class="lyrics-empty muted">Loading alignment queue…</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Auto alignment dataset generation -->
+      <section id="view-auto-align" class="view hidden">
+        <div class="align-topbar">
+          <div>
+            <h1>Auto alignment dataset generation</h1>
+            <div id="aal-stats" class="align-stats">Loading auto-alignment dashboard…</div>
+          </div>
+          <div class="align-top-actions">
+            <button class="btn primary small" data-aal-action="start-all" title="Queue every downloaded song for Cohere 2.0 full timing + lyrics alignment using the selected mode">▶ Generate dataset (all downloaded)</button>
+            <button class="btn accent-outline small" data-aal-action="start-lyrics" title="Only queue downloaded songs that already have stored lyrics">Only songs with lyrics</button>
+            <button class="btn small ghost" data-aal-action="retry-rejected" title="Re-run all rejected songs through the full pipeline">↻ Retry rejected</button>
+            <button class="btn small" data-aal-action="pause" id="aal-pause-btn" title="Pause claiming new songs; the current song finishes">Pause</button>
+            <button class="btn small ghost" data-aal-action="clear-pending" title="Remove songs that are queued but not currently running">Clear pending</button>
+            <button class="btn small ghost" data-aal-action="refresh" title="Refresh dashboard">Refresh</button>
+            <button class="btn small primary" data-aal-action="export" title="Export approved original lyrics + timings + audio path as JSONL">⤓ Export approved JSONL</button>
+            <button class="btn small ghost" data-aal-action="start-force" title="Re-run every downloaded song, including already approved/rejected ones">Re-run all</button>
+          </div>
+        </div>
+
+        <div class="aal-live-bar">
+          <div class="aal-live-main">
+            <div class="aal-live-title-row">
+              <span id="aal-mode-badge" class="asr-badge gpu">Cohere 2.0 full → rigid Δt</span>
+              <select id="aal-mode-select" class="aal-mode-select" title="Alignment mode for new and re-queued songs">
+                <option value="rigid">Rigid · one global Δt</option>
+                <option value="nonrigid">Non-rigid · per-line timings</option>
+              </select>
+              <strong id="aal-current-title">Idle</strong>
+              <span id="aal-paused-badge" class="pill warn hidden">Paused</span>
+              <span id="aal-current-stage" class="asr-chip">idle</span>
+            </div>
+            <div id="aal-current-msg" class="muted small aal-current-msg">No auto-alignment tasks queued yet.</div>
+            <div class="progress-track aal-progress-track"><div id="aal-progress-fill" class="progress-fill" style="width:0%"></div></div>
+            <div id="aal-next-msg" class="muted small aal-next-msg"></div>
+          </div>
+          <div class="aal-counts">
+            <div class="aal-count-card current"><span>Current</span><strong id="aal-count-current">0</strong><small>running + queued</small></div>
+            <div class="aal-count-card approved"><span>Approved</span><strong id="aal-count-approved">0</strong><small id="aal-approved-sub">original lyrics + timings</small></div>
+            <div class="aal-count-card rejected"><span>Needs review</span><strong id="aal-count-rejected">0</strong><small>rejected songs</small></div>
+            <div class="aal-count-card pending"><span>Not processed</span><strong id="aal-count-unqueued">0</strong><small>of <span id="aal-count-downloaded">0</span> downloaded</small></div>
+          </div>
+        </div>
+
+        <div class="aal-toolbar">
+          <div class="aal-tabs" role="tablist" aria-label="Auto alignment task lists">
+            <button type="button" class="aal-tab active" data-aal-tab="current">Current <span id="aal-tab-count-current">0</span></button>
+            <button type="button" class="aal-tab" data-aal-tab="approved">Approved <span id="aal-tab-count-approved">0</span></button>
+            <button type="button" class="aal-tab" data-aal-tab="rejected">Rejected <span id="aal-tab-count-rejected">0</span></button>
+            <button type="button" class="aal-tab" data-aal-tab="all">All <span id="aal-tab-count-all">0</span></button>
+          </div>
+          <input id="aal-search" class="aal-search" type="search" placeholder="Search title or artist…" autocomplete="off" spellcheck="false">
+          <span id="aal-list-meta" class="muted small"></span>
+        </div>
+
+        <div class="aal-grid">
+          <div class="aal-list-pane">
+            <div id="aal-list" class="aal-list">
+              <div class="aal-empty muted">Loading songs…</div>
+            </div>
+            <div class="aal-list-foot">
+              <button type="button" id="aal-load-more-btn" class="btn tiny ghost hidden">Load more</button>
+            </div>
+          </div>
+          <div class="aal-detail-pane">
+            <div class="aal-audio-bar">
+              <div class="aal-audio-meta">
+                <span class="muted small">Audio preview</span>
+                <strong id="aal-audio-title">Select a song</strong>
+              </div>
+              <audio id="aal-audio" controls preload="metadata"></audio>
+            </div>
+            <div id="aal-detail" class="aal-detail">
+              <div class="aal-empty muted">Select a song from the list to inspect original internet lyrics, Cohere 2.0 generated lines, timings and match evidence.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Settings -->
+      <section id="view-settings" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>Settings</h1>
+            <p class="muted">Download preferences, storage location, and backend diagnostics.</p>
+          </div>
+        </div>
+
+        <form id="settings-form" class="settings-card">
+          <div class="settings-grid">
+            <label class="field">
+              <span>MP3 bitrate</span>
+              <select id="setting-bitrate"></select>
+            </label>
+            <label class="field">
+              <span>Concurrent downloads</span>
+              <input id="setting-concurrency" type="number" min="1" max="8" step="1">
+            </label>
+            <label class="field field-wide">
+              <span>Music storage directory</span>
+              <input id="setting-storage" type="text" spellcheck="false">
+              <small class="muted">Default is <code>~/.ghostify-web/music</code>. Changing it only affects new downloads; existing files stay playable.</small>
+            </label>
+            <label class="field field-wide">
+              <span>Extra yt-dlp arguments (optional)</span>
+              <input id="setting-ytdlp-args" type="text" spellcheck="false" placeholder="--cookies-from-browser firefox">
+              <small class="muted">Passed to the existing spotdl downloader. Useful if YouTube asks you to sign in, e.g. <code>--cookies-from-browser firefox</code> or <code>--cookies /path/cookies.txt</code>.</small>
+            </label>
+          </div>
+
+          <div class="toggle-grid">
+            <label class="toggle-row">
+              <input id="setting-auto-download" type="checkbox">
+              <span>
+                <strong>Auto-download on add</strong>
+                <small class="muted">Start downloading every track as soon as a playlist is saved.</small>
+              </span>
+            </label>
+            <label class="toggle-row">
+              <input id="setting-auto-lyrics" type="checkbox">
+              <span>
+                <strong>Auto-fetch lyrics</strong>
+                <small class="muted">Automatically fetch synced lyrics when a track starts playing without any.</small>
+              </span>
+            </label>
+            <label class="toggle-row">
+              <input id="setting-loop-playlists" type="checkbox">
+              <span>
+                <strong>Loop playlists</strong>
+                <small class="muted">Restart the queue when it reaches the end (repeat off).</small>
+              </span>
+            </label>
+            <label class="toggle-row">
+              <input id="setting-hide-failed" type="checkbox">
+              <span>
+                <strong>Hide failed tracks</strong>
+                <small class="muted">Hide tracks that previously failed to download from track lists.</small>
+              </span>
+            </label>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn primary">Save settings</button>
+            <span id="settings-status" class="muted small"></span>
+          </div>
+        </form>
+
+        <div class="settings-card">
+          <div class="card-head-row">
+            <div>
+              <h2>Maintenance</h2>
+              <p class="muted small">Clean leftover temp files created by interrupted downloads.</p>
+            </div>
+            <button id="cleanup-btn" class="btn">Clean temp files</button>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <div class="card-head-row">
+            <div>
+              <h2>Backend diagnostics</h2>
+              <p class="muted small">These are the Python libraries imported from the Android app backend.</p>
+            </div>
+            <button id="diag-refresh-btn" class="btn">Refresh</button>
+          </div>
+          <div id="diagnostics-panel" class="diag-panel">Loading…</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom player bar -->
+    <footer class="player-bar" id="player-bar">
+      <div class="player-left">
+        <div class="now-cover-wrap" id="open-player-cover" title="Open now playing">
+          <img id="bar-cover" class="now-cover" alt="" src="" style="display:none">
+          <div id="bar-cover-placeholder" class="now-cover placeholder">♪</div>
+        </div>
+        <div class="now-meta">
+          <div id="bar-title" class="now-title">Nothing playing</div>
+          <div id="bar-artist" class="now-artist muted">Pick a downloaded track from a playlist</div>
+        </div>
+      </div>
+
+      <div class="player-center">
+        <div class="transport">
+          <button class="icon-btn" data-player-action="shuffle" title="Shuffle" id="bar-shuffle">🔀</button>
+          <button class="icon-btn" data-player-action="prev" title="Previous">⏮</button>
+          <button class="icon-btn play-btn" data-player-action="toggle" title="Play/Pause">
+            <span data-bind="play-icon">▶</span>
+          </button>
+          <button class="icon-btn" data-player-action="next" title="Next">⏭</button>
+          <button class="icon-btn" data-player-action="repeat" title="Repeat" id="bar-repeat">🔁</button>
+        </div>
+        <div class="seek-row">
+          <span id="bar-current-time" class="time">0:00</span>
+          <input id="bar-seek" class="seek" type="range" min="0" max="1000" value="0" step="1">
+          <span id="bar-duration" class="time">0:00</span>
+        </div>
+      </div>
+
+      <div class="player-right">
+        <button class="icon-btn small" data-player-action="mute" title="Mute" id="mute-btn">🔊</button>
+        <input id="bar-volume" class="volume" type="range" min="0" max="100" value="80" step="1">
+        <button class="btn ghost small" id="open-lyrics-btn" title="Lyrics">♪ Lyrics</button>
+        <button class="btn ghost small" id="open-queue-btn" title="Queue">☰ Queue</button>
+        <button class="btn ghost small" id="open-sleep-btn" title="Sleep timer">☾</button>
+        <button class="btn ghost small" id="open-full-player-btn" title="Full player">⤢</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Full player + lyrics overlay -->
+  <div id="full-player" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Now playing">
+    <div class="overlay-inner full-player-grid">
+      <div class="full-player-left">
+        <div class="overlay-top">
+          <span class="muted">Now playing</span>
+          <button class="icon-btn" id="close-full-player" title="Close">✕</button>
+        </div>
+        <div class="full-art-wrap">
+          <img id="full-cover" class="full-art" alt="" src="" style="display:none">
+          <div id="full-cover-placeholder" class="full-art placeholder">♪</div>
+        </div>
+        <div class="full-meta-row">
+          <div class="full-meta-text">
+            <div id="full-title" class="full-title">Nothing playing</div>
+            <div id="full-artist" class="full-artist muted">Pick a downloaded track</div>
+          </div>
+          <button class="btn ghost small" id="edit-metadata-btn" title="Edit track metadata">✎ Edit</button>
+        </div>
+        <div class="seek-row full-seek-row">
+          <span id="full-current-time" class="time">0:00</span>
+          <input id="full-seek" class="seek" type="range" min="0" max="1000" value="0" step="1">
+          <span id="full-duration" class="time">0:00</span>
+        </div>
+        <div class="transport full-transport">
+          <button class="icon-btn" data-player-action="shuffle" id="full-shuffle" title="Shuffle">🔀</button>
+          <button class="icon-btn" data-player-action="prev" title="Previous">⏮</button>
+          <button class="icon-btn play-btn" data-player-action="toggle" title="Play/Pause">
+            <span data-bind="play-icon">▶</span>
+          </button>
+          <button class="icon-btn" data-player-action="next" title="Next">⏭</button>
+          <button class="icon-btn" data-player-action="repeat" id="full-repeat" title="Repeat">🔁</button>
+        </div>
+        <div class="full-volume-row">
+          <button class="icon-btn small" data-player-action="mute" title="Mute">🔊</button>
+          <input id="full-volume" class="volume" type="range" min="0" max="100" value="80" step="1">
+        </div>
+      </div>
+
+      <div class="full-player-right lyrics-pane">
+        <div class="lyrics-head">
+          <div>
+            <h2>Lyrics</h2>
+            <div id="lyrics-source" class="muted small">No lyrics loaded</div>
+          </div>
+          <div class="lyrics-head-actions">
+            <button id="fetch-lyrics-btn" class="btn small primary" title="Fetch synced lyrics from LRCLIB (lrclib.net)">Fetch LRCLIB</button>
+            <button id="player-rigid-sync-btn" class="btn small accent-outline" title="Sync lyrics using the rigid aligner best model (full-song absolute placement)">⚡ Rigid Sync</button>
+            <button id="edit-lyrics-btn" class="btn small ghost">Edit / Sync</button>
+            <button id="ai-lyrics-btn" class="btn small accent-outline" title="Generate and inspect AI word-timestamped lyrics for this song">✨ AI Timing</button>
+          </div>
+        </div>
+        <div id="player-asr-bar" class="player-asr-bar hidden" aria-label="AI lyric timing models">
+          <div class="player-asr-bar-info">
+            <span class="asr-badge gpu">AI timing</span>
+            <span id="player-asr-speed" class="muted small"></span>
+          </div>
+          <div class="player-asr-modes" role="tablist" aria-label="Lyrics source view">
+            <button type="button" class="player-asr-mode active" data-player-asr-view="lyrics">Lyrics</button>
+            <button type="button" class="player-asr-mode hidden" data-player-asr-view="nano">Nano</button>
+            <button type="button" class="player-asr-mode hidden" data-player-asr-view="full">2.0</button>
+            <button type="button" class="player-asr-mode hidden" data-player-asr-view="both">Both</button>
+          </div>
+        </div>
+        <div id="lyrics-offset-row" class="lyrics-offset-row">
+          <span class="muted small">Sync offset:</span>
+          <button class="btn tiny" id="offset-minus-500">−0.5s</button>
+          <button class="btn tiny" id="offset-minus-100">−0.1s</button>
+          <span id="lyrics-offset-value" class="offset-value">0 ms</span>
+          <button class="btn tiny" id="offset-plus-100">+0.1s</button>
+          <button class="btn tiny" id="offset-plus-500">+0.5s</button>
+          <button class="btn tiny ghost" id="offset-reset">Reset</button>
+        </div>
+        <div id="lyrics-display" class="lyrics-display">
+          <div class="lyrics-empty muted">Play a track and fetch lyrics to see them here.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Queue / downloads drawer -->
+  <div id="queue-drawer" class="drawer hidden" role="dialog" aria-label="Queue">
+    <div class="drawer-head">
+      <div class="drawer-tabs">
+        <button class="drawer-tab active" data-queue-tab="playback">Up next</button>
+        <button class="drawer-tab" data-queue-tab="downloads">Downloads</button>
+      </div>
+      <button class="icon-btn" id="close-queue-drawer" title="Close">✕</button>
+    </div>
+    <div id="queue-playback-tab" class="drawer-body">
+      <div id="playback-queue-list" class="queue-list"></div>
+    </div>
+    <div id="queue-downloads-tab" class="drawer-body hidden">
+      <div class="download-controls">
+        <button id="queue-pause-btn" class="btn small">Pause</button>
+        <button id="queue-resume-btn" class="btn small">Resume</button>
+        <button id="queue-clear-btn" class="btn small danger">Clear queued</button>
+      </div>
+      <div id="download-queue-list" class="queue-list"></div>
+    </div>
+  </div>
+
+  <!-- Metadata edit modal -->
+  <div id="metadata-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Edit track metadata</h3>
+        <button class="icon-btn" data-close-modal="metadata-modal">✕</button>
+      </div>
+      <form id="metadata-form">
+        <label class="field">
+          <span>Title</span>
+          <input id="meta-title" type="text" required>
+        </label>
+        <label class="field">
+          <span>Artists (comma separated)</span>
+          <input id="meta-artists" type="text" required>
+        </label>
+        <label class="field">
+          <span>Album</span>
+          <input id="meta-album" type="text">
+        </label>
+        <p class="muted small">Only library metadata changes; the MP3 file is not renamed or re-downloaded.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn ghost" data-close-modal="metadata-modal">Cancel</button>
+          <button type="submit" class="btn primary">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Lyrics editor modal -->
+  <div id="lyrics-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3>Edit &amp; sync lyrics</h3>
+          <div class="muted small">LRC lines use <code>[mm:ss.xx]</code> timestamps. Use “Now” to stamp a line at the current playback time.</div>
+        </div>
+        <button class="icon-btn" data-close-modal="lyrics-modal">✕</button>
+      </div>
+      <div class="lyrics-edit-toolbar">
+        <button class="btn tiny" id="lyrics-shift-minus-500">Shift all −0.5s</button>
+        <button class="btn tiny" id="lyrics-shift-minus-100">Shift all −0.1s</button>
+        <button class="btn tiny" id="lyrics-shift-plus-100">Shift all +0.1s</button>
+        <button class="btn tiny" id="lyrics-shift-plus-500">Shift all +0.5s</button>
+        <button class="btn tiny" id="lyrics-add-line">+ Line at current time</button>
+        <button class="btn tiny ghost" id="lyrics-toggle-raw">Raw LRC</button>
+      </div>
+      <div id="lyrics-editor-lines" class="lyrics-editor-lines"></div>
+      <textarea id="lyrics-raw-textarea" class="lyrics-raw hidden" rows="16" placeholder="Paste plain lyrics or LRC here…"></textarea>
+      <div class="modal-actions">
+        <span id="lyrics-edit-hint" class="muted small"></span>
+        <button type="button" class="btn ghost" data-close-modal="lyrics-modal">Cancel</button>
+        <button type="button" class="btn primary" id="save-lyrics-btn">Save lyrics</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI lyric generation inspector modal -->
+  <div id="asr-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="AI lyric timing inspector">
+    <div class="modal-card modal-xwide asr-modal-card">
+      <div class="modal-head">
+        <div class="asr-modal-title-wrap">
+          <h3>AI lyric timing inspector</h3>
+          <div id="asr-modal-song" class="muted small">No song selected</div>
+        </div>
+        <div class="asr-modal-head-actions">
+          <select id="asr-result-select" title="Open another generated result">
+            <option value="">Open generated result…</option>
+          </select>
+          <button class="icon-btn" data-close-modal="asr-modal" title="Close">✕</button>
+        </div>
+      </div>
+      <div id="asr-modal-status" class="asr-modal-status muted small"></div>
+      <div id="asr-modal-body" class="asr-inspector hidden">
+        <div class="asr-inspector-top">
+          <div id="asr-meta" class="asr-meta"></div>
+          <div id="asr-speed-banner" class="asr-speed-banner hidden"></div>
+          <div class="asr-audio-row">
+            <audio id="asr-inspector-audio" controls preload="metadata"></audio>
+            <span class="muted small">Click a line or word to seek and play</span>
+          </div>
+        </div>
+        <div id="asr-compare-grid" class="asr-compare-grid hidden"></div>
+        <details id="asr-compare-reference" class="asr-compare-reference hidden">
+          <summary>Online reference lyrics</summary>
+          <pre id="asr-reference-text-compare" class="asr-reference-text"></pre>
+        </details>
+        <div id="asr-legacy-grid" class="asr-inspector-grid">
+          <div class="asr-pane">
+            <div class="asr-pane-head">
+              <strong id="asr-lines-heading">Generated LRC lines</strong>
+              <span id="asr-lines-count" class="muted small"></span>
+            </div>
+            <div id="asr-lines-list" class="asr-lines-list"></div>
+          </div>
+          <div class="asr-pane">
+            <div class="asr-tabs">
+              <button class="asr-tab active" data-asr-tab="words">ASR words</button>
+              <button class="asr-tab" data-asr-tab="lrc">Raw LRC</button>
+              <button class="asr-tab" data-asr-tab="reference">Online reference</button>
+            </div>
+            <div id="asr-tab-words" class="asr-tab-panel asr-words-list"></div>
+            <div id="asr-tab-lrc" class="asr-tab-panel hidden">
+              <textarea id="asr-lrc-editor" class="asr-lrc-editor" spellcheck="false" aria-label="Raw LRC"></textarea>
+            </div>
+            <div id="asr-tab-reference" class="asr-tab-panel hidden">
+              <pre id="asr-reference-text" class="asr-reference-text"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="asr-modal-empty" class="asr-modal-empty muted"></div>
+      <div class="modal-actions asr-modal-actions">
+        <span id="asr-modal-hint" class="muted small"></span>
+        <button id="asr-modal-generate-btn" class="btn small accent-outline">✨ Generate</button>
+        <button id="asr-modal-copy-btn" class="btn small ghost">Copy LRC</button>
+        <button id="asr-modal-save-btn" class="btn primary">Save lyrics to song</button>
+        <button class="btn ghost" data-close-modal="asr-modal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sleep timer modal -->
+  <div id="sleep-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-small">
+      <div class="modal-head">
+        <h3>Sleep timer</h3>
+        <button class="icon-btn" data-close-modal="sleep-modal">✕</button>
+      </div>
+      <div id="sleep-status" class="muted">Playback will pause when the timer ends.</div>
+      <div class="sleep-options">
+        <button class="btn tiny" data-sleep-minutes="15">15 min</button>
+        <button class="btn tiny" data-sleep-minutes="30">30 min</button>
+        <button class="btn tiny" data-sleep-minutes="45">45 min</button>
+        <button class="btn tiny" data-sleep-minutes="60">60 min</button>
+      </div>
+      <div class="sleep-custom">
+        <input id="sleep-custom-minutes" type="number" min="1" max="600" placeholder="Custom minutes">
+        <button class="btn small" id="sleep-custom-start">Start</button>
+      </div>
+      <div class="modal-actions">
+        <button class="btn ghost small" id="sleep-cancel-btn">Cancel timer</button>
+        <button class="btn small" data-close-modal="sleep-modal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <audio id="audio" preload="metadata"></audio>
+  <audio id="align-audio" preload="auto"></audio>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

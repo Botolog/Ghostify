@@ -31,3 +31,7 @@ __pycache__/
 *.swp
 # OS files
 .DS_Store
+
+# Ghostify web UI local runtime files
+webui/.venv/
+webui/data/
