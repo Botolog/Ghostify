@@ -63,6 +63,7 @@ if _SRC_PYTHON_DIR.is_dir():
 import ghostify_dl  # noqa: E402  (path setup must run first)
 from lyrics import LyricsResolver  # noqa: E402
 from rigid_aligner import RigidAligner, RigidAlignerError  # noqa: E402
+from nonrigid_aligner import NonRigidAligner, NonRigidAlignerError  # noqa: E402
 from asr_manager import AsrError, AsrManager  # noqa: E402
 from auto_align_manager import AutoAlignError, AutoAlignManager  # noqa: E402
 
@@ -989,6 +990,7 @@ class GhostifyWebApp:
         self._preview_lock = threading.Lock()
         self._lyrics_resolver = LyricsResolver()
         self._rigid_aligner = RigidAligner()
+        self._nonrigid_aligner = NonRigidAligner()
         threading.Thread(
             target=self._rigid_aligner.warmup,
             name="ghostify-rigid-warmup",
@@ -1708,6 +1710,45 @@ class GhostifyWebApp:
             raise APIError(400, f"Rigid align failed: {exc}", "RIGID_FAILED") from exc
         except Exception as exc:  # noqa: BLE001
             raise APIError(500, f"Rigid align failed: {exc}", "RIGID_FAILED") from exc
+        result["song_id"] = song_id
+        return result
+
+    def nonrigid_align_song(self, song_id: str, lines: Any = None) -> Dict[str, Any]:
+        song = self.db.get_song(song_id, include_lyrics=True)
+        if song is None:
+            raise APIError(404, "Song not found.", "NOT_FOUND")
+        audio_path = song.get("file_path")
+        if not audio_path or not Path(audio_path).is_file():
+            raise APIError(409, "Audio file is not available on disk.", "FILE_MISSING")
+
+        entries: List[tuple[float, str]] = []
+        if isinstance(lines, list) and lines:
+            for item in lines:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    time_ms = float(item.get("time_ms"))
+                except (TypeError, ValueError):
+                    continue
+                if time_ms != time_ms:  # NaN
+                    continue
+                text = str(item.get("text") or "")
+                if not text.strip():
+                    continue
+                entries.append((time_ms / 1000.0, text))
+        else:
+            entries = _parse_lrc_entries_for_rigid(song.get("lyrics") or "")
+        if not entries:
+            raise APIError(400, "This song has no timed lyrics to align.", "NO_LYRICS")
+
+        try:
+            result = self._nonrigid_aligner.align(audio_path, entries)
+        except NonRigidAlignerError as exc:
+            raise APIError(503, f"Non-rigid aligner unavailable: {exc}", "NONRIGID_UNAVAILABLE") from exc
+        except ValueError as exc:
+            raise APIError(400, f"Non-rigid align failed: {exc}", "NONRIGID_FAILED") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise APIError(500, f"Non-rigid align failed: {exc}", "NONRIGID_FAILED") from exc
         result["song_id"] = song_id
         return result
 

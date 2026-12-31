@@ -19,10 +19,18 @@ HTTP layer on top.
   lyric fetching.
 - **Sync lyrics**: live LRC highlighting while playing, click a line to seek,
   per-track sync offset, an LRC editor with line timestamps / "Now" stamping /
-  shift-all, and a one-click **⚡ Rigid Sync** button in the main player that runs
-  the rigid aligner's current best ONNX model (`export/vocal_encoder_int8.onnx`,
-  auto-reloaded when re-exported) over the full song and saves the aligned LRC
-  with `lyrics_source="rigid-align"` and offset 0.
+  shift-all, and one-click sync buttons in the main player:
+  - **⚡ Rigid Sync** runs the rigid aligner's current best ONNX model
+    (`export/vocal_encoder_int8.onnx`, auto-reloaded when re-exported) over the
+    full song and saves the globally shifted LRC with `lyrics_source="rigid-align"`
+    and offset 0.
+  - **⚡ Non-rigid Sync** runs the non-rigid ONNX ensemble
+    (`export/nonrigid_encoder_fp32.onnx` + `nonrigid_refiner_ensemble_fp32.onnx` +
+    `nonrigid_meta.json`), combining the two best checkpoints
+    `checkpoints/nonrigid_best/best_model.pt` and
+    `checkpoints/nonrigid_best_b/best_model.pt` with dual-anchor (`p0`/rough)
+    confidence selection and Viterbi per-line decoding, then saves the per-line
+    corrected LRC with `lyrics_source="nonrigid-align"` and offset 0.
 - Browser audio player with seek, volume, shuffle, repeat (off/all/one), queue,
   sleep timer, and Media Session metadata. When an AI timing result exists for the track,
   the regular player's lyrics pane shows **both models** (Cohere 2.0 nano vs Cohere 2.0)
@@ -236,6 +244,7 @@ arguments in Settings, for example:
 | `webui/auto_align_manager.py` | Persistent auto-align task queue with per-task mode, online lyric resolution, full-model ASR reuse/queueing, mode-aware approval/rejection and result JSON |
 | `webui/lyrics.py` | LRCLIB-only (lrclib.net) synced/plain lyric resolver with cooldown/cache |
 | `webui/rigid_aligner.py` | In-process ONNX rigid aligner best model used by the main-player Rigid Sync button and Align Dataset tab |
+| `webui/nonrigid_aligner.py` | In-process ONNX non-rigid per-line aligner ensemble (`nonrigid_best` + `nonrigid_best_b`) used by the main-player Non-rigid Sync button |
 | `webui/static/` | Vanilla HTML/CSS/JS single-page UI (no build step, no CDN) |
 | `webui/requirements.txt` | Desktop dependencies missing from the Android/Chaquopy environment |
 | `webui/run.sh` | Convenience venv + launcher script |

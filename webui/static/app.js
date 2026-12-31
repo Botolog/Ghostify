@@ -28,6 +28,7 @@ const state = {
     asrSongId: null,
     asrActiveSongId: null,
     rigidSyncing: false,
+    nonrigidSyncing: false,
   },
   editor: {
     songId: null,
@@ -1338,6 +1339,7 @@ function lyricSourceLabel(source) {
   if (key === 'asr') return 'AI generated (ASR)';
   if (key === 'lrclib') return 'LRCLIB (lrclib.net)';
   if (key === 'rigid-align' || key === 'rigid_align' || key === 'rigid') return 'Rigid aligned (best model)';
+  if (key === 'nonrigid-align' || key === 'nonrigid_align' || key === 'nonrigid' || key === 'non-rigid') return 'Non-rigid aligned (A+B best models)';
   return source;
 }
 
@@ -1647,10 +1649,16 @@ function updateLyricsHeader() {
     const btn = $(id);
     if (btn) btn.disabled = !state.lyrics.songId || !hasLyricsOrAsr;
   }
+  const syncBusy = !!(state.lyrics.rigidSyncing || state.lyrics.nonrigidSyncing);
   const rigidBtn = $('#player-rigid-sync-btn');
   if (rigidBtn) {
-    rigidBtn.disabled = !state.lyrics.songId || state.lyrics.loading || state.lyrics.rigidSyncing;
+    rigidBtn.disabled = !state.lyrics.songId || state.lyrics.loading || syncBusy;
     rigidBtn.textContent = state.lyrics.rigidSyncing ? 'Syncing…' : '⚡ Rigid Sync';
+  }
+  const nonrigidBtn = $('#player-nonrigid-sync-btn');
+  if (nonrigidBtn) {
+    nonrigidBtn.disabled = !state.lyrics.songId || state.lyrics.loading || syncBusy;
+    nonrigidBtn.textContent = state.lyrics.nonrigidSyncing ? 'Syncing…' : '⚡ Non-rigid Sync';
   }
 }
 
@@ -1832,13 +1840,60 @@ async function fetchCurrentLyrics(provider, silent = false) {
   }
 }
 
+async function ensurePlayerSyncedLyrics(songId, label) {
+  if (state.lyrics.synced && state.lyrics.lines.length) return true;
+  if (!state.lyrics.text) {
+    const fetched = await fetchCurrentLyrics('lrclib', true);
+    if (state.lyrics.songId !== songId) return false;
+    if (!fetched || !fetched.found) {
+      toast('No synced lyrics found on LRCLIB (lrclib.net) for this track.', 'error', 4200);
+      return false;
+    }
+  }
+  if (!state.lyrics.synced || !state.lyrics.lines.length) {
+    toast(`${label} needs timed lyrics. Fetch LRCLIB lyrics or add timings with Edit / Sync first.`, 'error', 4200);
+    return false;
+  }
+  return true;
+}
+
+async function savePlayerAlignedLyrics(songId, result, source, label) {
+  const corrected = Array.isArray(result.corrected) ? result.corrected : [];
+  const finalLines = corrected
+    .map((item) => ({
+      timeMs: Math.max(0, Math.round(Number(item.time_ms) || 0)),
+      text: String(item.text || ''),
+    }))
+    .filter((item) => item.text.trim().length > 0);
+  if (!finalLines.length) {
+    toast(`${label} returned no lyric lines.`, 'error');
+    return null;
+  }
+  const data = await api(`/api/songs/${encodeURIComponent(songId)}/lyrics`, {
+    method: 'PUT',
+    body: { lyrics: toLrcString(finalLines), offset_ms: 0, edited: true, source },
+  });
+  if (state.lyrics.songId !== songId) return null;
+  applyLyricsPayload(data);
+  if (state.currentPlaylist) {
+    const song = (state.currentPlaylist.songs || []).find((s) => s.id === songId);
+    if (song) {
+      song.has_lyrics = true;
+      song.lyrics_source = data.lyrics_source || source;
+      song.lyrics_edited = true;
+      song.lyrics_offset_ms = 0;
+    }
+  }
+  return data;
+}
+
 async function runPlayerRigidSync() {
   const songId = state.lyrics.songId || (player.current && player.current.id);
   if (!songId) {
     toast('Play a track first.', 'error');
     return;
   }
-  if (state.lyrics.rigidSyncing) return;
+  if (state.lyrics.rigidSyncing || state.lyrics.nonrigidSyncing) return;
   if (state.lyrics.loading) {
     toast('Lyrics are still loading — try again in a moment.', 'info');
     return;
@@ -1846,56 +1901,16 @@ async function runPlayerRigidSync() {
   state.lyrics.rigidSyncing = true;
   updateLyricsHeader();
   try {
-    if (!state.lyrics.synced || !state.lyrics.lines.length) {
-      if (!state.lyrics.text) {
-        const fetched = await fetchCurrentLyrics('lrclib', true);
-        if (state.lyrics.songId !== songId) return;
-        if (!fetched || !fetched.found) {
-          toast('No synced lyrics found on LRCLIB (lrclib.net) for this track.', 'error', 4200);
-          return;
-        }
-      }
-      if (!state.lyrics.synced || !state.lyrics.lines.length) {
-        toast('Rigid sync needs timed lyrics. Fetch LRCLIB lyrics or add timings with Edit / Sync first.', 'error', 4200);
-        return;
-      }
-    }
+    if (!(await ensurePlayerSyncedLyrics(songId, 'Rigid sync'))) return;
+    if (state.lyrics.songId !== songId) return;
     const lines = state.lyrics.lines.map((line) => ({ time_ms: line.timeMs, text: line.text }));
     const result = await api(`/api/songs/${encodeURIComponent(songId)}/rigid-align`, {
       method: 'POST',
       body: { lines },
     });
     if (state.lyrics.songId !== songId) return;
-    const corrected = Array.isArray(result.corrected) ? result.corrected : [];
-    if (!corrected.length) {
-      toast('Rigid align returned no lyric lines.', 'error');
-      return;
-    }
-    const finalLines = corrected
-      .map((item) => ({
-        timeMs: Math.max(0, Math.round(Number(item.time_ms) || 0)),
-        text: String(item.text || ''),
-      }))
-      .filter((item) => item.text.trim().length > 0);
-    if (!finalLines.length) {
-      toast('Rigid align returned no lyric lines.', 'error');
-      return;
-    }
-    const data = await api(`/api/songs/${encodeURIComponent(songId)}/lyrics`, {
-      method: 'PUT',
-      body: { lyrics: toLrcString(finalLines), offset_ms: 0, edited: true, source: 'rigid-align' },
-    });
-    if (state.lyrics.songId !== songId) return;
-    applyLyricsPayload(data);
-    if (state.currentPlaylist) {
-      const song = (state.currentPlaylist.songs || []).find((s) => s.id === songId);
-      if (song) {
-        song.has_lyrics = true;
-        song.lyrics_source = data.lyrics_source || 'rigid-align';
-        song.lyrics_edited = true;
-        song.lyrics_offset_ms = 0;
-      }
-    }
+    const data = await savePlayerAlignedLyrics(songId, result, 'rigid-align', 'Rigid align');
+    if (!data) return;
     const shiftMs = Math.round(Number(result.shift_ms) || 0);
     const confidence = result.confidence || {};
     const score = confidence.score !== undefined ? confidence.score : '?';
@@ -1910,6 +1925,47 @@ async function runPlayerRigidSync() {
     showError(err);
   } finally {
     state.lyrics.rigidSyncing = false;
+    updateLyricsHeader();
+  }
+}
+
+async function runPlayerNonrigidSync() {
+  const songId = state.lyrics.songId || (player.current && player.current.id);
+  if (!songId) {
+    toast('Play a track first.', 'error');
+    return;
+  }
+  if (state.lyrics.rigidSyncing || state.lyrics.nonrigidSyncing) return;
+  if (state.lyrics.loading) {
+    toast('Lyrics are still loading — try again in a moment.', 'info');
+    return;
+  }
+  state.lyrics.nonrigidSyncing = true;
+  updateLyricsHeader();
+  try {
+    if (!(await ensurePlayerSyncedLyrics(songId, 'Non-rigid sync'))) return;
+    if (state.lyrics.songId !== songId) return;
+    const lines = state.lyrics.lines.map((line) => ({ time_ms: line.timeMs, text: line.text }));
+    const result = await api(`/api/songs/${encodeURIComponent(songId)}/nonrigid-align`, {
+      method: 'POST',
+      body: { lines },
+    });
+    if (state.lyrics.songId !== songId) return;
+    const data = await savePlayerAlignedLyrics(songId, result, 'nonrigid-align', 'Non-rigid align');
+    if (!data) return;
+    const confidence = result.confidence || {};
+    const score = confidence.score !== undefined ? confidence.score : '?';
+    const anchor = result.anchor || confidence.anchor || 'rough';
+    const variants = result.ensemble ? 'A+B' : 'best';
+    toast(
+      `Lyrics synced with non-rigid best models (${variants}): anchor ${anchor} · posterior ${score}% · ${lines.length} lines`,
+      'success',
+      4600
+    );
+  } catch (err) {
+    showError(err);
+  } finally {
+    state.lyrics.nonrigidSyncing = false;
     updateLyricsHeader();
   }
 }
@@ -2657,6 +2713,8 @@ function bindEvents() {
   $('#fetch-lyrics-btn').addEventListener('click', () => fetchCurrentLyrics('lrclib'));
   const rigidSyncBtn = $('#player-rigid-sync-btn');
   if (rigidSyncBtn) rigidSyncBtn.addEventListener('click', runPlayerRigidSync);
+  const nonrigidSyncBtn = $('#player-nonrigid-sync-btn');
+  if (nonrigidSyncBtn) nonrigidSyncBtn.addEventListener('click', runPlayerNonrigidSync);
   $('#edit-lyrics-btn').addEventListener('click', openLyricsEditor);
   const aiLyricsBtn = $('#ai-lyrics-btn');
   if (aiLyricsBtn) {

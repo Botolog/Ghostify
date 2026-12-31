@@ -373,6 +373,9 @@ class GhostifyHandler(BaseHTTPRequestHandler):
             if method == "POST" and tail == ["rigid-align"]:
                 self._send_json(200, app.rigid_align_song(song_id, body.get("lines")))
                 return
+            if method == "POST" and tail == ["nonrigid-align"]:
+                self._send_json(200, app.nonrigid_align_song(song_id, body.get("lines")))
+                return
             if method == "POST" and tail == ["generate-lyrics"]:
                 self._send_json(
                     201,
