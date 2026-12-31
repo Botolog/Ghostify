@@ -46,6 +46,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lyrics
@@ -57,6 +58,7 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -116,6 +118,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import android.content.res.Configuration
+import android.widget.Toast
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.Job
@@ -522,6 +525,7 @@ fun FullPlayerOverlay(
                     onRetryLyrics = contract::retryLyrics,
                     onEdit = { lyricsEditing = true },
                     onSeekTo = contract::seekTo,
+                    onAlignLyrics = { onResult -> contract.alignLyrics(onResult) },
                 )
             } else {
                 FullPlayerContent(
@@ -2182,9 +2186,12 @@ private fun LyricsFullScreen(
     onRetryLyrics: () -> Unit,
     onEdit: () -> Unit,
     onSeekTo: (Long) -> Unit,
+    onAlignLyrics: (onResult: (Boolean) -> Unit) -> Unit,
 ) {
     val parsed = remember(lyrics) { lyrics?.let { parseLrc(it) } ?: emptyList() }
     val currentIndex = remember(parsed, positionMs) { currentLineIndex(parsed, positionMs) }
+    val context = LocalContext.current
+    var aligning by remember { mutableStateOf(false) }
 
     // Scoping on the parsed lyrics gives every track its own list, scroll position and
     // autoscroll, so a new song starts at its own top instead of inheriting the old one.
@@ -2233,6 +2240,34 @@ private fun LyricsFullScreen(
                     modifier = Modifier.padding(start = 4.dp),
                 )
                 Spacer(modifier = Modifier.weight(1f))
+                IconButton(
+                    onClick = {
+                        if (aligning) return@IconButton
+                        aligning = true
+                        onAlignLyrics { success ->
+                            aligning = false
+                            val message = if (success) {
+                                "Lyrics aligned"
+                            } else {
+                                "Couldn't align lyrics"
+                            }
+                            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    enabled = !aligning && parsed.isNotEmpty(),
+                ) {
+                    if (aligning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.FlashOn,
+                            contentDescription = "Auto-align lyrics with AI",
+                        )
+                    }
+                }
                 IconButton(onClick = onEdit, modifier = Modifier.padding(end = 8.dp)) {
                     Icon(
                         imageVector = Icons.Rounded.Edit,

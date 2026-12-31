@@ -4,6 +4,7 @@ import xyz.botolog.ghostify.data.db.dao.SongDao
 import xyz.botolog.ghostify.data.repo.PlaylistRepository
 import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.download.DownloadManager
+import xyz.botolog.ghostify.lyrics.LyricsAlignmentEngine
 import xyz.botolog.ghostify.player.PlayerController
 import xyz.botolog.ghostify.player.MediaItemMapper
 import xyz.botolog.ghostify.player.core.CurrentItem
@@ -56,6 +57,7 @@ class PlayerViewModel(
     private val downloads: DownloadManager,
     private val settingsRepository: SettingsRepository,
     private val playlistRepo: PlaylistRepository,
+    private val lyricsAlignment: LyricsAlignmentEngine? = null,
 ) : ContractViewModel(), PlayerContract {
 
     private val _state = MutableStateFlow(PlayerUiState())
@@ -283,6 +285,44 @@ class PlayerViewModel(
                 Timber.i("PlayerViewModel.saveLyrics: done")
             } catch (e: Exception) {
                 Timber.e(e, "PlayerViewModel.saveLyrics: FAILED")
+            }
+        }
+    }
+
+    override fun alignLyrics(onResult: (Boolean) -> Unit) {
+        Timber.i("PlayerViewModel.alignLyrics: START")
+        val songId = currentSongId.value
+        val engine = lyricsAlignment
+        if (songId == null || engine == null) {
+            Timber.w("PlayerViewModel.alignLyrics: no songId or alignment engine (songId=$songId)")
+            onResult(false)
+            return
+        }
+        launch {
+            try {
+                val song = songDao.getById(songId)
+                val lyrics = song?.lyrics
+                val path = song?.filePath
+                if (lyrics.isNullOrBlank() || path.isNullOrBlank()) {
+                    Timber.w("PlayerViewModel.alignLyrics: missing lyrics or file for songId=$songId")
+                    onResult(false)
+                    return@launch
+                }
+                val aligned = engine.align(path, lyrics)
+                if (aligned.isBlank()) {
+                    Timber.w("PlayerViewModel.alignLyrics: empty result for songId=$songId")
+                    onResult(false)
+                    return@launch
+                }
+                downloads.updateLyricsForSong(songId, aligned)
+                downloads.markLyricsEdited(songId)
+                Timber.i("PlayerViewModel.alignLyrics: saved ${aligned.length} chars for songId=$songId")
+                onResult(true)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.e(e, "PlayerViewModel.alignLyrics: FAILED for songId=$songId")
+                onResult(false)
             }
         }
     }

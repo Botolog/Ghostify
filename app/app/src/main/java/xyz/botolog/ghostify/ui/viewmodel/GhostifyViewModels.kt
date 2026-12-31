@@ -6,6 +6,7 @@ import xyz.botolog.ghostify.data.repo.SettingsRepository
 import xyz.botolog.ghostify.data.repo.SongRepository
 import xyz.botolog.ghostify.download.DownloadManager
 import xyz.botolog.ghostify.file.MusicStore
+import xyz.botolog.ghostify.lyrics.OnDeviceLyricsAligner
 import xyz.botolog.ghostify.mstream.InMemoryMStreamCredentialStore
 import xyz.botolog.ghostify.mstream.MStreamCredentialStore
 import xyz.botolog.ghostify.mstream.MStreamSyncController
@@ -78,7 +79,14 @@ class GhostifyViewModels(
         newId = newId,
     )
 
-    private val playerVm = PlayerViewModel(player, songRepo.songDao, downloads, settings, repo)
+    private val playerVm = PlayerViewModel(
+        player,
+        songRepo.songDao,
+        downloads,
+        settings,
+        repo,
+        OnDeviceLyricsAligner(context.applicationContext),
+    )
 
     private val settingsVm = SettingsViewModel(
         context = context,

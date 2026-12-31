@@ -70,6 +70,17 @@ interface PlayerContract {
     fun saveLyrics(lyrics: String, edited: Boolean = false)
 
     /**
+     * Aligns the current track's timed lyrics to its audio with the on-device non-rigid model
+     * and saves the corrected timestamps.
+     *
+     * @param onResult called on the main thread with `true` when aligned lyrics were saved,
+     * `false` when the track has no timed lyrics/audio or alignment failed.
+     */
+    fun alignLyrics(onResult: (Boolean) -> Unit) {
+        onResult(false)
+    }
+
+    /**
      * Persists edited title/artists/album for a song and refreshes the player so the
      * now-playing line and the queue editor show the new values straight away.
      *

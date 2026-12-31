@@ -32,6 +32,11 @@
 # rules. They are split out so a Chaquopy upgrade only touches one file.
 # ----------------------------------------------------------------------------
 
+# --- ONNX Runtime (on-device lyric alignment) ---
+# The native libraries construct/reference Java objects by name across JNI, so
+# the whole Java API must survive minification untouched.
+-keep class ai.onnxruntime.** { *; }
+
 # --- Native libs (ffmpeg, libpython.so) ---
 # R8 cannot strip native libs, but never mangle native method bindings.
 -keepclasseswithmembernames class * {
