@@ -112,6 +112,9 @@ class AsrManager:
         self._unload_requested = False
         self._last_unloaded_at: Optional[int] = None
         self._last_unload_reason: Optional[str] = None
+        self._reset_event = threading.Event()
+        self._busy = False
+        self._busy_cond = threading.Condition()
 
         # Clean stale temp stems from a previous crashed run and resume any task
         # that was running when the server stopped.
@@ -684,6 +687,8 @@ class AsrManager:
 
     def _process_claimed(self, row: Dict[str, Any]) -> None:
         song_id = str(row.get("song_id"))
+        if self._reset_event.is_set():
+            return
         song = self.app.db.get_song(song_id, include_lyrics=True)
         if song is None:
             self._mark_error(song_id, "Song was deleted before generation started.")
@@ -745,10 +750,12 @@ class AsrManager:
             self._mark_error(song_id, f"Could not send task to GPU worker: {exc}")
             return
 
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not self._reset_event.is_set():
             try:
                 line = proc.stdout.readline()
             except Exception:  # noqa: BLE001
+                if self._reset_event.is_set():
+                    return
                 if self._stop.is_set():
                     self._update_row(
                         song_id,
@@ -763,6 +770,8 @@ class AsrManager:
                 self._mark_error(song_id, "GPU worker pipe failed unexpectedly.")
                 return
             if line == "":
+                if self._reset_event.is_set():
+                    return
                 if self._stop.is_set():
                     # Server stopping: leave task pending for restart.
                     self._update_row(
@@ -786,6 +795,8 @@ class AsrManager:
                 continue
             if not isinstance(event, dict):
                 continue
+            if self._reset_event.is_set():
+                return
             event_type = event.get("type")
             event_song = str(event.get("song_id") or "")
             if event_type == "event":
@@ -874,6 +885,8 @@ class AsrManager:
                 self._mark_error(song_id, str(event.get("error") or "Generation failed."))
                 return
         # stop requested while reading
+        if self._reset_event.is_set():
+            return
         self._update_row(
             song_id,
             status="pending",
@@ -900,10 +913,14 @@ class AsrManager:
             if row is None:
                 self._stop.wait(0.5)
                 continue
+            with self._busy_cond:
+                self._busy = True
             try:
                 self._process_claimed(row)
             except Exception as exc:  # noqa: BLE001
-                if self._stop.is_set():
+                if self._reset_event.is_set():
+                    pass
+                elif self._stop.is_set():
                     self._update_row(
                         str(row.get("song_id")),
                         status="pending",
@@ -917,6 +934,78 @@ class AsrManager:
                     self._restart_worker()
             finally:
                 self._last_activity = time.monotonic()
+                with self._busy_cond:
+                    self._busy = False
+                    self._busy_cond.notify_all()
+
+    def reset_all(self) -> Dict[str, Any]:
+        """Stop the active GPU worker/task and delete all ASR tasks/cache/temp."""
+        with self._state_lock:
+            self._paused = True
+            self._unload_requested = False
+            self._reset_event.set()
+            proc = self._proc
+            self._proc = None
+            self._worker_loaded = False
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:  # noqa: BLE001
+                pass
+        with self._busy_cond:
+            self._busy_cond.notify_all()
+            self._busy_cond.wait_for(lambda: not self._busy, timeout=8.0)
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream is not None and not stream.closed:
+                        stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        with self._state_lock:
+            handle = self._log_handle
+            self._log_handle = None
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:  # noqa: BLE001
+                pass
+        deleted_tasks = 0
+        try:
+            deleted_tasks = self.app.db.execute("DELETE FROM asr_tasks")
+        except Exception:  # noqa: BLE001
+            deleted_tasks = 0
+        removed_results = 0
+        removed_tmp = 0
+        for folder in (self.results_dir, self.tmp_dir):
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                for child in list(folder.iterdir()):
+                    try:
+                        if child.is_dir():
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            child.unlink(missing_ok=True)
+                        if folder == self.results_dir:
+                            removed_results += 1
+                        else:
+                            removed_tmp += 1
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        self._reset_event.clear()
+        self._paused = False
+        self._last_activity = time.monotonic()
+        return {
+            "deleted_tasks": int(deleted_tasks),
+            "removed_results": removed_results,
+            "removed_tmp": removed_tmp,
+        }
 
     def shutdown(self) -> None:
         self._stop.set()

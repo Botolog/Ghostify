@@ -1160,6 +1160,23 @@ body:not(.typing-in-align) .align-shortcuts kbd { user-select: none; }
 
 /* ---------------- Auto alignment dataset generation ---------------- */
 
+.aal-lyrics-collect-bar {
+  background: rgba(18, 26, 36, 0.86);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 9px 13px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.aal-lyrics-collect-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.aal-lyrics-collect-top #aal-lyrics-collect-text { flex: 1 1 320px; }
 .aal-live-bar {
   display: flex;
   align-items: stretch;

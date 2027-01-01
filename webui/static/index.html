@@ -259,15 +259,27 @@
             <div id="aal-stats" class="align-stats">Loading auto-alignment dashboard…</div>
           </div>
           <div class="align-top-actions">
-            <button class="btn primary small" data-aal-action="start-all" title="Queue every downloaded song for Cohere 2.0 full timing + lyrics alignment using the selected mode">▶ Generate dataset (all downloaded)</button>
-            <button class="btn accent-outline small" data-aal-action="start-lyrics" title="Only queue downloaded songs that already have stored lyrics">Only songs with lyrics</button>
+            <button class="btn primary small" data-aal-action="start-all" title="Fetch missing LRCLIB lyrics for downloaded songs, then queue every downloaded song with lyrics for Cohere 2.0 timing + alignment using the selected mode">▶ Generate dataset (all downloaded)</button>
+            <button class="btn accent-outline small" data-aal-action="start-lyrics" title="Only queue downloaded songs that already have stored/fetched lyrics (no lyric fetching)">Only songs with lyrics</button>
             <button class="btn small ghost" data-aal-action="retry-rejected" title="Re-run all rejected songs through the full pipeline">↻ Retry rejected</button>
             <button class="btn small" data-aal-action="pause" id="aal-pause-btn" title="Pause claiming new songs; the current song finishes">Pause</button>
             <button class="btn small ghost" data-aal-action="clear-pending" title="Remove songs that are queued but not currently running">Clear pending</button>
             <button class="btn small ghost" data-aal-action="refresh" title="Refresh dashboard">Refresh</button>
             <button class="btn small primary" data-aal-action="export" title="Export approved original lyrics + timings + audio path as JSONL">⤓ Export approved JSONL</button>
-            <button class="btn small ghost" data-aal-action="start-force" title="Re-run every downloaded song, including already approved/rejected ones">Re-run all</button>
+            <button class="btn small ghost" data-aal-action="start-force" title="Fetch missing LRCLIB lyrics, then re-run every downloaded song with lyrics, including already approved/rejected ones">Re-run all</button>
+            <button class="btn small accent-outline" data-aal-action="collect-lyrics" id="aal-collect-lyrics-btn" title="Try to collect LRCLIB lyrics for every song in the library that currently has no lyrics (queued through the global 40 requests/minute LRCLIB cap)">✨ Fetch lyrics for all lyricless songs</button>
+            <button class="btn small danger" data-aal-action="reset-all" id="aal-reset-dataset-btn" title="Stop the pipeline and completely delete all auto-alignment tasks/results, ASR cache/temp, and auto-align-saved song lyrics">🗑 Full reset dataset</button>
           </div>
+        </div>
+
+        <div id="aal-lyrics-collect-bar" class="aal-lyrics-collect-bar hidden">
+          <div class="aal-lyrics-collect-top">
+            <strong>Missing-lyrics collector</strong>
+            <span id="aal-lyrics-collect-text" class="muted small"></span>
+            <button type="button" class="btn tiny ghost" data-aal-action="collect-lyrics-pause" id="aal-lyrics-collect-pause">Pause</button>
+            <button type="button" class="btn tiny ghost" data-aal-action="collect-lyrics-cancel" id="aal-lyrics-collect-cancel">Stop</button>
+          </div>
+          <div class="progress-track aal-progress-track"><div id="aal-lyrics-collect-progress" class="progress-fill" style="width:0%"></div></div>
         </div>
 
         <div class="aal-live-bar">

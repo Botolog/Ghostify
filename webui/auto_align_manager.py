@@ -21,9 +21,11 @@ as JSON under ``<data_dir>/auto_align/results/<song_id>.json``.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -109,8 +111,11 @@ class AutoAlignManager:
         self.results_dir = self.root / "results"
         self.results_dir.mkdir(parents=True, exist_ok=True)
         self._stop = threading.Event()
-        self._paused = False
+        self._paused = self._load_paused()
         self._state_lock = threading.RLock()
+        self._reset_event = threading.Event()
+        self._busy = False
+        self._busy_cond = threading.Condition()
 
         # Anything left running from a previous process resumes as pending.
         try:
@@ -131,6 +136,23 @@ class AutoAlignManager:
         self._thread.start()
 
     # -- helpers ----------------------------------------------------------
+
+    def _load_paused(self) -> bool:
+        """Restore the paused flag so a restart never auto-resumes a batch."""
+        try:
+            raw = self.app.db.get_setting_raw("auto_align_paused")
+            if raw is None:
+                return False
+            return bool(json.loads(raw))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _set_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+        try:
+            self.app.db.set_setting_raw("auto_align_paused", json.dumps(bool(paused)))
+        except Exception:  # noqa: BLE001
+            pass
 
     def _song_file(self, song: Dict[str, Any]) -> Optional[Path]:
         raw = str(song.get("file_path") or "").strip()
@@ -243,16 +265,83 @@ class AutoAlignManager:
         )
         return self._task_payload(row) or {"song_id": song_id, "status": "pending"}
 
+    def _prefetch_missing_lyrics(self, songs: List[Dict[str, Any]]) -> Dict[str, int]:
+        """Fetch + store LRCLIB lyrics for downloaded songs that lack them.
+
+        The main ``Generate dataset`` action uses this so the auto-align queue
+        only receives songs that are downloaded and have fetched lyrics.
+        Already-stored lyrics are never overwritten; failed/not-found songs
+        stay without lyrics and are excluded from the queue.
+        """
+        pending = [song for song in songs if not str(song.get("lyrics") or "").strip()]
+        if not pending:
+            return {"attempted": 0, "fetched": 0, "failed": 0}, set()
+
+        def resolve_one(song: Dict[str, Any]) -> Optional[str]:
+            title = str(song.get("title") or "").strip()
+            if not title:
+                return None
+            artists = str(song.get("artists") or "").strip()
+            album = str(song.get("album") or "").strip()
+            try:
+                duration_ms = int(song.get("duration_ms") or 0)
+            except (TypeError, ValueError):
+                duration_ms = 0
+            try:
+                resolved = self.app._lyrics_resolver.fetch(
+                    title,
+                    artists,
+                    album=album,
+                    duration_ms=duration_ms,
+                    provider="auto",
+                )
+            except Exception:  # noqa: BLE001 - network/provider errors skip the song
+                return None
+            if not resolved:
+                return None
+            text = str(resolved[0] or "").strip()
+            source = str(resolved[1] or "lrclib")
+            if not text:
+                return None
+            try:
+                self.app.db.update_song(
+                    song["id"],
+                    lyrics=text,
+                    lyrics_source=source,
+                    lyrics_edited=0,
+                )
+            except Exception:  # noqa: BLE001
+                return None
+            return str(song["id"])
+
+        try:
+            configured = int(os.environ.get("GHOSTIFY_AUTO_ALIGN_LYRICS_WORKERS", "8"))
+        except (TypeError, ValueError):
+            configured = 8
+        workers = max(1, min(configured, len(pending)))
+        fetched_ids = set()
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ghostify-lyrics") as pool:
+            for song_id in pool.map(resolve_one, pending):
+                if song_id:
+                    fetched_ids.add(song_id)
+        return {
+            "attempted": len(pending),
+            "fetched": len(fetched_ids),
+            "failed": len(pending) - len(fetched_ids),
+        }, fetched_ids
+
     def enqueue_all(
         self,
         only_with_lyrics: bool = False,
         force: bool = False,
         retry_rejected: bool = False,
         mode: str = "rigid",
+        fetch_missing_lyrics: bool = False,
     ) -> Dict[str, Any]:
         mode = _safe_mode(mode)
         songs = self.app.db.fetchall(
-            "SELECT id, file_path, lyrics FROM songs WHERE status = 'DOWNLOADED' "
+            "SELECT id, file_path, lyrics, title, artists, album, duration_ms FROM songs "
+            "WHERE status = 'DOWNLOADED' "
             "AND file_path IS NOT NULL AND TRIM(file_path) != '' "
             "ORDER BY playlist_id, position, id"
         )
@@ -260,18 +349,17 @@ class AutoAlignManager:
             "SELECT song_id, status FROM auto_align_tasks"
         )
         existing = {row["song_id"]: row for row in existing_rows}
-        to_enqueue: List[str] = []
+        require_lyrics = bool(only_with_lyrics or fetch_missing_lyrics)
+        selected: List[tuple[int, str]] = []
+        fetch_candidates: List[tuple[int, Dict[str, Any]]] = []
         skipped_done = 0
         skipped_rejected = 0
         skipped_active = 0
         skipped_no_lyrics = 0
         missing_files = 0
-        for song in songs:
+        for idx, song in enumerate(songs):
             if self._song_file(song) is None:
                 missing_files += 1
-                continue
-            if only_with_lyrics and not str(song.get("lyrics") or "").strip():
-                skipped_no_lyrics += 1
                 continue
             row = existing.get(song["id"])
             status = row.get("status") if row else None
@@ -284,7 +372,29 @@ class AutoAlignManager:
             if status == "rejected" and not force and not retry_rejected:
                 skipped_rejected += 1
                 continue
-            to_enqueue.append(song["id"])
+            has_lyrics = bool(str(song.get("lyrics") or "").strip())
+            if has_lyrics:
+                selected.append((idx, song["id"]))
+                continue
+            if require_lyrics:
+                if fetch_missing_lyrics:
+                    fetch_candidates.append((idx, song))
+                else:
+                    skipped_no_lyrics += 1
+                continue
+            selected.append((idx, song["id"]))
+
+        fetch_summary = {"attempted": 0, "fetched": 0, "failed": 0}
+        if fetch_candidates:
+            fetch_summary, fetched_now = self._prefetch_missing_lyrics(
+                [song for _, song in fetch_candidates]
+            )
+            for idx, song in fetch_candidates:
+                if song["id"] in fetched_now:
+                    selected.append((idx, song["id"]))
+                else:
+                    skipped_no_lyrics += 1
+        to_enqueue = [song_id for _, song_id in sorted(selected, key=lambda item: item[0])]
 
         if to_enqueue:
             with self.app.db.tx() as con:
@@ -317,6 +427,9 @@ class AutoAlignManager:
             "skipped_active": skipped_active,
             "skipped_no_lyrics": skipped_no_lyrics,
             "missing_files": missing_files,
+            "fetched_lyrics": int(fetch_summary.get("fetched") or 0),
+            "lyrics_fetch_attempted": int(fetch_summary.get("attempted") or 0),
+            "lyrics_fetch_failed": int(fetch_summary.get("failed") or 0),
             "total_downloaded": len(songs),
         }
 
@@ -350,11 +463,11 @@ class AutoAlignManager:
         return {"cleared": count}
 
     def pause(self) -> Dict[str, Any]:
-        self._paused = True
+        self._set_paused(True)
         return self.status()
 
     def resume(self) -> Dict[str, Any]:
-        self._paused = False
+        self._set_paused(False)
         return self.status()
 
     # -- status / inspection ---------------------------------------------
@@ -743,6 +856,8 @@ class AutoAlignManager:
 
     def _process_claimed(self, row: Dict[str, Any]) -> None:
         song_id = str(row.get("song_id"))
+        if self._reset_event.is_set():
+            return
         mode = _row_mode(row)
         song = self.app.db.get_song(song_id, include_lyrics=True)
         if song is None:
@@ -767,6 +882,8 @@ class AutoAlignManager:
             message="Fetching original internet lyrics…",
         )
         reference_text, reference_source = self._resolve_original_lyrics(song)
+        if self._reset_event.is_set():
+            return
         if not reference_text:
             analysis = _align_for_mode(
                 mode, "", [], reference_source=None
@@ -862,7 +979,7 @@ class AutoAlignManager:
                 return
 
             last_sig: Optional[tuple] = None
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._reset_event.is_set():
                 asr_row = self.app.db.fetchone(
                     "SELECT * FROM asr_tasks WHERE song_id = ?", (song_id,)
                 )
@@ -895,7 +1012,7 @@ class AutoAlignManager:
                         if status == "pending":
                             fields["progress"] = 5
                         self._update_row(song_id, **fields)
-                    self._stop.wait(0.5)
+                    self._reset_event.wait(0.5)
                     continue
                 if status == "done":
                     break
@@ -908,7 +1025,7 @@ class AutoAlignManager:
                     error=err,
                 )
                 return
-            if self._stop.is_set():
+            if self._stop.is_set() or self._reset_event.is_set():
                 return
 
             full_model, full_path = self._load_full_model_result(song_id)
@@ -921,6 +1038,8 @@ class AutoAlignManager:
                 )
                 return
 
+        if self._reset_event.is_set():
+            return
         # 3. Align original lyrics to generated timestamps.
         words = list((full_model or {}).get("words") or [])
         if mode == "nonrigid":
@@ -952,7 +1071,15 @@ class AutoAlignManager:
             full_model=full_model,
             reused=reused,
         )
+        if self._reset_event.is_set():
+            return
         result_path = self._write_result(song_id, result_payload)
+        if self._reset_event.is_set():
+            try:
+                result_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
         metrics = analysis.get("metrics") or {}
         delta_ms = analysis.get("delta_ms") if mode == "rigid" else None
 
@@ -1215,8 +1342,22 @@ class AutoAlignManager:
                 pass
         return self.get_task_detail(song_id)
 
+    def prepare_reset(self) -> None:
+        """Pause claiming and stop the in-flight auto-align task."""
+        self._set_paused(True)
+        self._reset_event.set()
+        with self._busy_cond:
+            self._busy_cond.notify_all()
+            self._busy_cond.wait_for(lambda: not self._busy, timeout=8.0)
+
+    def finish_reset(self) -> None:
+        self._reset_event.clear()
+        self._set_paused(False)
+        self._last_activity = time.monotonic() if hasattr(self, "_last_activity") else 0.0
+
     def shutdown(self) -> None:
         self._stop.set()
+        self._reset_event.set()
         try:
             self.app.db.execute(
                 "UPDATE auto_align_tasks SET status = 'pending', stage = 'queued', "
@@ -1240,11 +1381,15 @@ class AutoAlignManager:
             if row is None:
                 self._stop.wait(0.5)
                 continue
+            with self._busy_cond:
+                self._busy = True
             try:
                 self._process_claimed(row)
             except Exception as exc:  # noqa: BLE001
                 song_id = str(row.get("song_id"))
-                if self._stop.is_set():
+                if self._reset_event.is_set():
+                    pass
+                elif self._stop.is_set():
                     self._update_row(
                         song_id,
                         status="pending",
@@ -1260,3 +1405,7 @@ class AutoAlignManager:
                         f"Internal auto-align error: {exc}",
                         error=str(exc),
                     )
+            finally:
+                with self._busy_cond:
+                    self._busy = False
+                    self._busy_cond.notify_all()

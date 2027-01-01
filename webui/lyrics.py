@@ -1,10 +1,12 @@
 """Synced-lyrics resolver for the web UI.
 
-The only lyrics provider is LRCLIB (https://lrclib.net) — free public API,
-rate-limited. Candidates are scored against the track's known title, artists,
-album and duration so cover versions / live versions / wrong matches are
-rejected. Results are cached in memory (per song metadata) and 429 responses
-trigger a short cooldown so the resolver does not hammer the API.
+The only lyrics provider is LRCLIB (https://lrclib.net) — free public API.
+Every request to lrclib.net goes through the process-wide queued limiter in
+``lrclib_client.py`` (hard cap: 40 requests per rolling 60 seconds total across
+all LRCLIB endpoints). Candidates are scored against the track's known title,
+artists, album and duration so cover versions / live versions / wrong matches
+are rejected. Results are cached in memory (per song metadata) and 429
+responses trigger a short cooldown.
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ import unicodedata
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import requests
+
+from lrclib_client import is_local_lrclib_backend, lrclib_get
 
 # (connect, read) timeout matching ghostify_consts.LYRICS_* values.
 _HTTP_TIMEOUT = (8, 10)
@@ -251,33 +255,52 @@ class LyricsResolver:
         hit, cached = self._cache_get(cache_key)
         if hit:
             return cached
-        with self._lock:
-            if time.time() < self._lrclib_cooldown_until:
-                # Don't hammer LRCLIB during a 429 cooldown; don't cache failure
-                # so auto can retry after cooldown.
-                return None
+        local_backend = is_local_lrclib_backend()
+        if not local_backend:
+            with self._lock:
+                if time.time() < self._lrclib_cooldown_until:
+                    # Don't hammer online LRCLIB during a 429 cooldown.
+                    return None
 
         artist_list = _split_artists(artists)
         first_artist = artist_list[0] if artist_list else str(artists or "")
-        queries: List[Dict[str, str]] = []
+        queries: List[Dict[str, Any]] = []
         if title:
-            queries.append({"track_name": str(title), "artist_name": first_artist})
+            base_params: Dict[str, Any] = {"track_name": str(title), "artist_name": first_artist}
+            if local_backend:
+                if album:
+                    base_params["album_name"] = str(album)
+                if duration_ms:
+                    try:
+                        base_params["duration"] = round(float(duration_ms) / 1000.0, 3)
+                    except (TypeError, ValueError):
+                        pass
+            queries.append(base_params)
             full_artists = ", ".join(artist_list)
             if len(artist_list) > 1 and full_artists != first_artist:
-                queries.append({"track_name": str(title), "artist_name": full_artists})
+                alt_params: Dict[str, Any] = {"track_name": str(title), "artist_name": full_artists}
+                if local_backend:
+                    if album:
+                        alt_params["album_name"] = str(album)
+                    if duration_ms:
+                        try:
+                            alt_params["duration"] = round(float(duration_ms) / 1000.0, 3)
+                        except (TypeError, ValueError):
+                            pass
+                queries.append(alt_params)
 
         candidates: List[Dict[str, Any]] = []
         for params in queries:
             try:
-                response = requests.get(
-                    "https://lrclib.net/api/search",
+                response = lrclib_get(
+                    "/api/search",
                     params=params,
                     headers=_LRCLIB_HEADERS,
-                    timeout=_HTTP_TIMEOUT,
+                    timeout=((30, 120) if local_backend else _HTTP_TIMEOUT),
                 )
             except requests.RequestException:
                 continue
-            if response.status_code == 429:
+            if response.status_code == 429 and not local_backend:
                 retry_after = 60
                 try:
                     retry_after = int(response.headers.get("Retry-After", "60"))

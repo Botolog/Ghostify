@@ -21,6 +21,7 @@ the web server process without GPU dependencies.
 from __future__ import annotations
 
 import difflib
+import math
 import statistics
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -663,18 +664,75 @@ def _nonrigid_early_result(
     }
 
 
+def _line_original_ms(line: Dict[str, Any]) -> Optional[float]:
+    for key in ("original_time_ms", "time_ms"):
+        raw = line.get(key)
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            return value
+    return None
+
+
+def _fit_original_to_generated(
+    pairs: Sequence[Tuple[float, float]],
+) -> Optional[Tuple[float, float]]:
+    """Fit generated_ms = slope * original_ms + intercept from anchor pairs."""
+    clean: List[Tuple[float, float]] = []
+    for orig, gen in pairs:
+        if orig is None or gen is None:
+            continue
+        try:
+            x = float(orig)
+            y = float(gen)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(x) and math.isfinite(y):
+            clean.append((x, y))
+    if len(clean) < 2:
+        return None
+    xs = [p[0] for p in clean]
+    if max(xs) - min(xs) < 20.0:
+        return None
+    mx = sum(x for x, _ in clean) / len(clean)
+    my = sum(y for _, y in clean) / len(clean)
+    denom = sum((x - mx) ** 2 for x, _ in clean)
+    if denom <= 1e-9:
+        return None
+    slope = sum((x - mx) * (y - my) for x, y in clean) / denom
+    intercept = my - slope * mx
+    if not math.isfinite(slope) or not math.isfinite(intercept) or slope <= 0.0:
+        return None
+    return slope, intercept
+
+
 def _apply_nonrigid_times(
     line_info: List[Dict[str, Any]],
     duration_ms: int = 0,
 ) -> None:
     """Fill per-line calculated times from reliable anchors.
 
-    Reliable lines keep their own first-word Cohere timestamp.  Every other
-    line is estimated from the nearest reliable lines before and after:
-    the exact average of the two anchors when one line is missing, a linear
-    interpolation across a longer gap, and a spacing-based extrapolation at
-    the head/tail.  Timestamps are then snapped to a strictly increasing 10 ms
-    grid without using any global delta t.
+    Reliable lines keep their own first-word Cohere timestamp.  Missing or
+    low-confidence lines are estimated from surrounding reliable lines:
+
+    * When the fetched LRCLIB lyrics carry original timestamps, each missing
+      line keeps its **original relative position** between the surrounding
+      reliable lines (e.g. if line B was 1/3 of the way from A to C in the
+      LRCLIB timing, it is placed 1/3 of the way from A's to C's generated
+      timing).  This works for runs with multiple missing lines too.
+    * Up to 2 reliable anchors before and 2 after the missing block provide
+      local context for head/tail extrapolation and for the rare case where
+      immediate anchor original timings are unavailable; a local linear
+      original-time -> generated-time mapping is fitted from those anchors.
+    * If original timing is unavailable (plain lyrics), fall back to the old
+      line-position average/interpolation and spacing-based extrapolation.
+
+    Timestamps are then snapped to a strictly increasing 10 ms grid without
+    using any global delta t.
     """
     n = len(line_info)
     anchors = [
@@ -690,9 +748,11 @@ def _apply_nonrigid_times(
         return
 
     times: List[Optional[float]] = [None] * n
+    original_times: List[Optional[float]] = [_line_original_ms(line) for line in line_info]
     for i in anchors:
         times[i] = float(line_info[i]["asr_time_ms"])
 
+    # Fallback spacing from reliable anchors (ms of generated time per line).
     spacings: List[float] = []
     for left, right in zip(anchors, anchors[1:]):
         gap = right - left
@@ -707,25 +767,110 @@ def _apply_nonrigid_times(
         spacing = 2000.0
     spacing = max(300.0, min(10000.0, spacing))
 
-    first_anchor = anchors[0]
-    first_time = float(times[first_anchor])
-    for i in range(first_anchor):
-        times[i] = max(0.0, first_time - spacing * float(first_anchor - i))
-        line_info[i]["estimated_from"] = {
-            "method": "after_extrapolated",
-            "after_line_index": first_anchor,
-            "after_time_ms": int(line_info[first_anchor]["asr_time_ms"]),
-            "spacing_ms": _round_10(spacing),
-        }
+    all_anchor_pairs = [
+        (original_times[a], float(times[a]))
+        for a in anchors
+        if original_times[a] is not None and times[a] is not None
+    ]
 
-    for left, right in zip(anchors, anchors[1:]):
+    # -- Interior gaps between reliable anchors ---------------------------
+    for pos in range(len(anchors) - 1):
+        left = anchors[pos]
+        right = anchors[pos + 1]
         span = right - left
         if span <= 1:
             continue
         left_time = float(times[left])
         right_time = float(times[right])
+        orig_left = original_times[left]
+        orig_right = original_times[right]
+        proportional = (
+            orig_left is not None
+            and orig_right is not None
+            and orig_right - orig_left >= 20.0
+        )
+
+        # Up to 2 reliable anchors backwards (incl. left) and 2 forwards
+        # (incl. right) for local context / fallback mapping.
+        pre_context = [a for a in anchors if a <= left][-2:]
+        post_context = [a for a in anchors if a >= right][:2]
+        context_indices: List[int] = []
+        for idx in pre_context + post_context:
+            if idx not in context_indices:
+                context_indices.append(idx)
+        context_pairs = [
+            (original_times[a], float(times[a]))
+            for a in context_indices
+            if original_times[a] is not None and times[a] is not None
+        ]
+        context_map = _fit_original_to_generated(context_pairs)
+        if context_map is None:
+            context_map = _fit_original_to_generated(all_anchor_pairs)
+
+        last_fraction: Optional[float] = None
         for i in range(left + 1, right):
+            orig_i = original_times[i]
+            if proportional and orig_i is not None and orig_left is not None and orig_right is not None:
+                raw_fraction = (orig_i - orig_left) / (orig_right - orig_left)
+                fraction = max(0.0, min(1.0, raw_fraction))
+                if last_fraction is not None:
+                    fraction = max(fraction, last_fraction)
+                last_fraction = fraction
+                times[i] = left_time + (right_time - left_time) * fraction
+                estimate: Dict[str, Any] = {
+                    "method": "lrclib_proportional_interpolation",
+                    "before_line_index": left,
+                    "after_line_index": right,
+                    "before_time_ms": int(line_info[left]["asr_time_ms"]),
+                    "after_time_ms": int(line_info[right]["asr_time_ms"]),
+                    "before_original_time_ms": int(round(orig_left)),
+                    "after_original_time_ms": int(round(orig_right)),
+                    "line_original_time_ms": int(round(orig_i)),
+                    "original_fraction": round(fraction, 6),
+                    "context_line_indices": context_indices,
+                    "context_anchor_count": len(context_pairs),
+                    "missing_run_length": span - 1,
+                }
+                if raw_fraction < 0.0 or raw_fraction > 1.0:
+                    estimate["fraction_clamped"] = True
+                line_info[i]["estimated_from"] = estimate
+                continue
+
+            # Immediate anchors lack original timing: use the local context
+            # mapping if possible before falling back to line position.
+            mapped_time: Optional[float] = None
+            if orig_i is not None and context_map is not None:
+                slope, intercept = context_map
+                predicted = slope * orig_i + intercept
+                if math.isfinite(predicted):
+                    mapped_time = max(left_time, min(right_time, predicted))
+            if mapped_time is not None:
+                times[i] = mapped_time
+                frac_mapped = (
+                    (mapped_time - left_time) / (right_time - left_time)
+                    if right_time > left_time
+                    else 0.0
+                )
+                if last_fraction is not None:
+                    frac_mapped = max(frac_mapped, last_fraction)
+                last_fraction = frac_mapped
+                line_info[i]["estimated_from"] = {
+                    "method": "lrclib_context_linear_interpolation",
+                    "before_line_index": left,
+                    "after_line_index": right,
+                    "before_time_ms": int(line_info[left]["asr_time_ms"]),
+                    "after_time_ms": int(line_info[right]["asr_time_ms"]),
+                    "line_original_time_ms": int(round(orig_i)),
+                    "context_line_indices": context_indices,
+                    "context_anchor_count": len(context_pairs),
+                    "missing_run_length": span - 1,
+                }
+                continue
+
             fraction = float(i - left) / float(span)
+            if last_fraction is not None:
+                fraction = max(fraction, last_fraction)
+            last_fraction = fraction
             times[i] = left_time + (right_time - left_time) * fraction
             method = (
                 "before_after_average"
@@ -738,18 +883,102 @@ def _apply_nonrigid_times(
                 "after_line_index": right,
                 "before_time_ms": int(line_info[left]["asr_time_ms"]),
                 "after_time_ms": int(line_info[right]["asr_time_ms"]),
+                "fallback": "original_timing_unavailable",
+                "missing_run_length": span - 1,
             }
 
+    # -- Head: missing lines before the first reliable anchor --------------
+    first_anchor = anchors[0]
+    if first_anchor > 0:
+        first_time = float(times[first_anchor])
+        head_context = anchors[:2]  # up to 2 reliable lines forwards
+        head_pairs = [
+            (original_times[a], float(times[a]))
+            for a in head_context
+            if original_times[a] is not None and times[a] is not None
+        ]
+        head_map = _fit_original_to_generated(head_pairs)
+        if head_map is None:
+            head_map = _fit_original_to_generated(all_anchor_pairs)
+        for i in range(first_anchor):
+            orig_i = original_times[i]
+            mapped_time: Optional[float] = None
+            if orig_i is not None and head_map is not None:
+                slope, intercept = head_map
+                predicted = slope * orig_i + intercept
+                if math.isfinite(predicted):
+                    reserve = max(0.0, first_time - 10.0 * float(first_anchor - i))
+                    mapped_time = max(0.0, min(predicted, reserve))
+            if mapped_time is not None:
+                times[i] = mapped_time
+                line_info[i]["estimated_from"] = {
+                    "method": "lrclib_proportional_extrapolation",
+                    "extrapolated": "before",
+                    "after_line_index": first_anchor,
+                    "after_time_ms": int(line_info[first_anchor]["asr_time_ms"]),
+                    "line_original_time_ms": int(round(orig_i)),
+                    "context_line_indices": head_context,
+                    "context_anchor_count": len(head_pairs),
+                    "missing_run_length": first_anchor,
+                }
+            else:
+                times[i] = max(0.0, first_time - spacing * float(first_anchor - i))
+                line_info[i]["estimated_from"] = {
+                    "method": "after_extrapolated",
+                    "after_line_index": first_anchor,
+                    "after_time_ms": int(line_info[first_anchor]["asr_time_ms"]),
+                    "spacing_ms": _round_10(spacing),
+                    "fallback": "original_timing_unavailable",
+                    "missing_run_length": first_anchor,
+                }
+
+    # -- Tail: missing lines after the last reliable anchor ----------------
     last_anchor = anchors[-1]
-    last_time = float(times[last_anchor])
-    for i in range(last_anchor + 1, n):
-        times[i] = last_time + spacing * float(i - last_anchor)
-        line_info[i]["estimated_from"] = {
-            "method": "before_extrapolated",
-            "before_line_index": last_anchor,
-            "before_time_ms": int(line_info[last_anchor]["asr_time_ms"]),
-            "spacing_ms": _round_10(spacing),
-        }
+    if last_anchor < n - 1:
+        last_time = float(times[last_anchor])
+        tail_context = anchors[-2:]  # up to 2 reliable lines backwards
+        tail_pairs = [
+            (original_times[a], float(times[a]))
+            for a in tail_context
+            if original_times[a] is not None and times[a] is not None
+        ]
+        tail_map = _fit_original_to_generated(tail_pairs)
+        if tail_map is None:
+            tail_map = _fit_original_to_generated(all_anchor_pairs)
+        for i in range(last_anchor + 1, n):
+            orig_i = original_times[i]
+            mapped_time: Optional[float] = None
+            if orig_i is not None and tail_map is not None:
+                slope, intercept = tail_map
+                predicted = slope * orig_i + intercept
+                if math.isfinite(predicted):
+                    reserve = last_time + 10.0 * float(i - last_anchor)
+                    upper = float(duration_ms) if duration_ms and duration_ms > reserve else None
+                    mapped_time = max(reserve, predicted)
+                    if upper is not None:
+                        mapped_time = min(mapped_time, upper)
+            if mapped_time is not None:
+                times[i] = mapped_time
+                line_info[i]["estimated_from"] = {
+                    "method": "lrclib_proportional_extrapolation",
+                    "extrapolated": "after",
+                    "before_line_index": last_anchor,
+                    "before_time_ms": int(line_info[last_anchor]["asr_time_ms"]),
+                    "line_original_time_ms": int(round(orig_i)),
+                    "context_line_indices": tail_context,
+                    "context_anchor_count": len(tail_pairs),
+                    "missing_run_length": n - 1 - last_anchor,
+                }
+            else:
+                times[i] = last_time + spacing * float(i - last_anchor)
+                line_info[i]["estimated_from"] = {
+                    "method": "before_extrapolated",
+                    "before_line_index": last_anchor,
+                    "before_time_ms": int(line_info[last_anchor]["asr_time_ms"]),
+                    "spacing_ms": _round_10(spacing),
+                    "fallback": "original_timing_unavailable",
+                    "missing_run_length": n - 1 - last_anchor,
+                }
 
     prev = -10
     for i, line in enumerate(line_info):
@@ -1089,7 +1318,8 @@ def nonrigid_align_original_to_generated(
     if estimated_lines > 0:
         warnings.append(
             f"{estimated_lines} line(s) had a missing or low-confidence first word; "
-            "their timestamps were estimated from the nearest reliable lines."
+            "their timestamps were estimated from surrounding reliable lines using "
+            "LRCLIB original timing proportions when available."
         )
 
     metrics = {

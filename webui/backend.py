@@ -66,6 +66,7 @@ from rigid_aligner import RigidAligner, RigidAlignerError  # noqa: E402
 from nonrigid_aligner import NonRigidAligner, NonRigidAlignerError  # noqa: E402
 from asr_manager import AsrError, AsrManager  # noqa: E402
 from auto_align_manager import AutoAlignError, AutoAlignManager  # noqa: E402
+from lyrics_collector import LyricsCollector  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Error type used by the HTTP layer.
@@ -1002,15 +1003,19 @@ class GhostifyWebApp:
         self.queue.start()
         self.asr = AsrManager(self)
         self.auto_align = AutoAlignManager(self)
+        self.lyrics_collector = LyricsCollector(self)
 
     def shutdown(self) -> None:
         try:
-            self.auto_align.shutdown()
+            self.lyrics_collector.shutdown()
         finally:
             try:
-                self.asr.shutdown()
+                self.auto_align.shutdown()
             finally:
-                self.queue.shutdown()
+                try:
+                    self.asr.shutdown()
+                finally:
+                    self.queue.shutdown()
 
     # -- settings ---------------------------------------------------------
 
@@ -1815,6 +1820,27 @@ class GhostifyWebApp:
     def list_asr_results(self) -> Dict[str, Any]:
         return {"results": self.asr.list_results()}
 
+    # -- background missing-lyrics collector ------------------------------
+
+    def start_collect_missing_lyrics(self, downloaded_only: bool = False) -> Dict[str, Any]:
+        return self.lyrics_collector.start(downloaded_only=bool(downloaded_only))
+
+    def get_collect_missing_lyrics_status(self) -> Dict[str, Any]:
+        return self.lyrics_collector.status()
+
+    def pause_collect_missing_lyrics(self) -> Dict[str, Any]:
+        return self.lyrics_collector.pause()
+
+    def resume_collect_missing_lyrics(self) -> Dict[str, Any]:
+        return self.lyrics_collector.resume()
+
+    def cancel_collect_missing_lyrics(self) -> Dict[str, Any]:
+        return self.lyrics_collector.cancel()
+
+    def get_lrclib_backend_status(self) -> Dict[str, Any]:
+        from lrclib_client import lrclib_backend_info
+        return lrclib_backend_info()
+
     # -- auto alignment dataset generation --------------------------------
 
     def _raise_auto_align(self, exc: AutoAlignError) -> None:
@@ -1840,10 +1866,11 @@ class GhostifyWebApp:
 
     def enqueue_all_auto_align(
         self,
-        only_with_lyrics: bool = False,
+        only_with_lyrics: bool = True,
         force: bool = False,
         retry_rejected: bool = False,
         mode: str = "rigid",
+        fetch_missing_lyrics: bool = False,
     ) -> Dict[str, Any]:
         try:
             summary = self.auto_align.enqueue_all(
@@ -1851,6 +1878,7 @@ class GhostifyWebApp:
                 force=bool(force),
                 retry_rejected=bool(retry_rejected),
                 mode=mode,
+                fetch_missing_lyrics=bool(fetch_missing_lyrics),
             )
         except AutoAlignError as exc:
             self._raise_auto_align(exc)
@@ -1875,6 +1903,59 @@ class GhostifyWebApp:
 
     def resume_auto_align(self) -> Dict[str, Any]:
         return self.auto_align.resume()
+
+    def reset_auto_align_dataset(self) -> Dict[str, Any]:
+        """Stop the pipeline and fully wipe the auto-align dataset + ASR cache."""
+        try:
+            self.lyrics_collector.cancel()
+        except Exception:  # noqa: BLE001
+            pass
+        self.auto_align.prepare_reset()
+        asr_summary: Dict[str, Any] = {}
+        try:
+            asr_summary = self.asr.reset_all()
+        finally:
+            deleted_tasks = 0
+            try:
+                deleted_tasks = self.db.execute("DELETE FROM auto_align_tasks")
+            except Exception:  # noqa: BLE001
+                deleted_tasks = 0
+            removed_results = 0
+            try:
+                folder = self.auto_align.results_dir
+                folder.mkdir(parents=True, exist_ok=True)
+                for child in list(folder.iterdir()):
+                    try:
+                        if child.is_dir():
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            child.unlink(missing_ok=True)
+                        removed_results += 1
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            songs_reset = 0
+            try:
+                songs_reset = self.db.execute(
+                    "UPDATE songs SET lyrics = NULL, lyrics_source = NULL, "
+                    "lyrics_edited = 0, lyrics_offset_ms = 0 "
+                    "WHERE lyrics_source = 'auto-align'"
+                )
+            except Exception:  # noqa: BLE001
+                songs_reset = 0
+            self.auto_align.finish_reset()
+        summary = {
+            "deleted_auto_align_tasks": int(deleted_tasks),
+            "removed_auto_align_results": int(removed_results),
+            "deleted_asr_tasks": int(asr_summary.get("deleted_tasks") or 0),
+            "removed_asr_results": int(asr_summary.get("removed_results") or 0),
+            "removed_asr_tmp": int(asr_summary.get("removed_tmp") or 0),
+            "songs_lyrics_reset": int(songs_reset),
+        }
+        summary["status"] = self.auto_align.status()
+        summary["asr_status"] = self.asr.status()
+        return summary
 
     def get_auto_align_status(self) -> Dict[str, Any]:
         return self.auto_align.status()

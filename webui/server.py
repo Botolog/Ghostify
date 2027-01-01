@@ -289,6 +289,33 @@ class GhostifyHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "name": "Ghostify Web", "version": "1.0"})
             return
 
+        # ---- LRCLIB backend status (local SQLite wrapper vs online)
+        if method == "GET" and rest in (["lrclib", "status"], ["lrclib", "backend"]):
+            self._send_json(200, app.get_lrclib_backend_status())
+            return
+
+        # ---- background missing-lyrics collector (all lyricless songs)
+        if method == "GET" and rest in (["lyrics", "collect-missing"], ["lyrics", "collect-missing", "status"]):
+            self._send_json(200, app.get_collect_missing_lyrics_status())
+            return
+        if method == "POST" and rest in (["lyrics", "collect-missing"], ["lyrics", "collect-missing", "start"]):
+            self._send_json(
+                200,
+                app.start_collect_missing_lyrics(
+                    downloaded_only=bool(body.get("downloaded_only", False))
+                ),
+            )
+            return
+        if method == "POST" and rest == ["lyrics", "collect-missing", "pause"]:
+            self._send_json(200, app.pause_collect_missing_lyrics())
+            return
+        if method == "POST" and rest == ["lyrics", "collect-missing", "resume"]:
+            self._send_json(200, app.resume_collect_missing_lyrics())
+            return
+        if method == "POST" and rest == ["lyrics", "collect-missing", "cancel"]:
+            self._send_json(200, app.cancel_collect_missing_lyrics())
+            return
+
         # ---- settings
         if method == "GET" and rest == ["settings"]:
             self._send_json(200, app.get_settings())
@@ -475,14 +502,18 @@ class GhostifyHandler(BaseHTTPRequestHandler):
         if method == "POST" and rest == ["auto-align", "clear-pending"]:
             self._send_json(200, app.clear_auto_align_pending())
             return
+        if method == "POST" and rest in (["auto-align", "reset"], ["auto-align", "reset-all"]):
+            self._send_json(200, app.reset_auto_align_dataset())
+            return
         if method == "POST" and rest == ["auto-align", "enqueue-all"]:
             self._send_json(
                 200,
                 app.enqueue_all_auto_align(
-                    only_with_lyrics=bool(body.get("only_with_lyrics", False)),
+                    only_with_lyrics=bool(body.get("only_with_lyrics", True)),
                     force=bool(body.get("force", False)),
                     retry_rejected=bool(body.get("retry_rejected", False)),
                     mode=str(body.get("mode") or "rigid"),
+                    fetch_missing_lyrics=bool(body.get("fetch_missing_lyrics", False)),
                 ),
             )
             return

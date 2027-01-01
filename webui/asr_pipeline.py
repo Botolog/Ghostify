@@ -378,6 +378,156 @@ def split_asr_words_into_lines(
     return lines
 
 
+def _fit_ref_time_mapping(pairs: Sequence[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+    clean: List[Tuple[float, float]] = []
+    for orig, gen in pairs:
+        if orig is None or gen is None:
+            continue
+        try:
+            x = float(orig)
+            y = float(gen)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(x) and math.isfinite(y):
+            clean.append((x, y))
+    if len(clean) < 2:
+        return None
+    xs = [x for x, _ in clean]
+    if max(xs) - min(xs) < 20.0:
+        return None
+    mx = sum(x for x, _ in clean) / len(clean)
+    my = sum(y for _, y in clean) / len(clean)
+    denom = sum((x - mx) ** 2 for x, _ in clean)
+    if denom <= 1e-9:
+        return None
+    slope = sum((x - mx) * (y - my) for x, y in clean) / denom
+    intercept = my - slope * mx
+    if not math.isfinite(slope) or not math.isfinite(intercept) or slope <= 0:
+        return None
+    return slope, intercept
+
+
+def _fill_reference_line_times(
+    line_times: List[Optional[int]],
+    ref_times: List[Optional[int]],
+    duration_ms: int,
+) -> None:
+    """Fill unmatched reference lines from matched ASR anchors only.
+
+    Never treats the original reference timestamp as a standalone known time:
+    unmatched lines follow their original relative position between matched
+    ASR anchors (or local context extrapolation / spacing when reference times
+    are unavailable).
+    """
+    n = len(line_times)
+    anchors = [i for i, value in enumerate(line_times) if value is not None]
+    if not anchors:
+        return
+    times: List[Optional[float]] = [
+        float(value) if value is not None else None for value in line_times
+    ]
+    refs: List[Optional[float]] = [
+        float(value) if value is not None else None for value in ref_times
+    ]
+    spacings: List[float] = []
+    for left, right in zip(anchors, anchors[1:]):
+        gap = right - left
+        if gap > 0:
+            delta = float(times[right]) - float(times[left])
+            if delta > 0:
+                spacings.append(delta / gap)
+    if spacings:
+        spacing = float(statistics.median(spacings))
+    elif duration_ms and duration_ms > 0:
+        spacing = float(duration_ms) / float(max(1, n + 1))
+    else:
+        spacing = 2000.0
+    spacing = max(300.0, min(10000.0, spacing))
+    all_pairs = [
+        (refs[a], times[a]) for a in anchors
+        if refs[a] is not None and times[a] is not None
+    ]
+
+    # Interior gaps.
+    for pos in range(len(anchors) - 1):
+        left = anchors[pos]
+        right = anchors[pos + 1]
+        span = right - left
+        if span <= 1:
+            continue
+        left_time = float(times[left])
+        right_time = float(times[right])
+        orig_left = refs[left]
+        orig_right = refs[right]
+        proportional = (
+            orig_left is not None
+            and orig_right is not None
+            and orig_right - orig_left >= 20.0
+        )
+        last_fraction: Optional[float] = None
+        for i in range(left + 1, right):
+            orig_i = refs[i]
+            if proportional and orig_i is not None and orig_left is not None and orig_right is not None:
+                fraction = max(0.0, min(1.0, (orig_i - orig_left) / (orig_right - orig_left)))
+            else:
+                fraction = float(i - left) / float(span)
+            if last_fraction is not None:
+                fraction = max(fraction, last_fraction)
+            last_fraction = fraction
+            times[i] = left_time + (right_time - left_time) * fraction
+
+    # Head before first matched anchor: use up to 2 anchors forwards.
+    first_anchor = anchors[0]
+    if first_anchor > 0:
+        first_time = float(times[first_anchor])
+        head_anchors = anchors[:2]
+        head_pairs = [
+            (refs[a], times[a]) for a in head_anchors
+            if refs[a] is not None and times[a] is not None
+        ]
+        head_map = _fit_ref_time_mapping(head_pairs) or _fit_ref_time_mapping(all_pairs)
+        for i in range(first_anchor):
+            value: Optional[float] = None
+            if refs[i] is not None and head_map is not None:
+                slope, intercept = head_map
+                predicted = slope * refs[i] + intercept
+                if math.isfinite(predicted):
+                    reserve = max(0.0, first_time - 10.0 * float(first_anchor - i))
+                    value = max(0.0, min(predicted, reserve))
+            if value is None:
+                value = max(0.0, first_time - spacing * float(first_anchor - i))
+            times[i] = value
+
+    # Tail after last matched anchor: use up to 2 anchors backwards.
+    last_anchor = anchors[-1]
+    if last_anchor < n - 1:
+        last_time = float(times[last_anchor])
+        tail_anchors = anchors[-2:]
+        tail_pairs = [
+            (refs[a], times[a]) for a in tail_anchors
+            if refs[a] is not None and times[a] is not None
+        ]
+        tail_map = _fit_ref_time_mapping(tail_pairs) or _fit_ref_time_mapping(all_pairs)
+        for i in range(last_anchor + 1, n):
+            value = None
+            if refs[i] is not None and tail_map is not None:
+                slope, intercept = tail_map
+                predicted = slope * refs[i] + intercept
+                if math.isfinite(predicted):
+                    reserve = last_time + 10.0 * float(i - last_anchor)
+                    value = max(reserve, predicted)
+                    if duration_ms and duration_ms > reserve:
+                        value = min(value, float(duration_ms))
+            if value is None:
+                value = last_time + spacing * float(i - last_anchor)
+            times[i] = value
+
+    for i, value in enumerate(times):
+        if value is None:
+            value = 0.0
+        line_times[i] = _round_10(max(0.0, float(value)))
+
+
 def align_reference_to_asr_lines(
     reference: Dict[str, Any],
     words: Sequence[Dict[str, Any]],
@@ -548,28 +698,11 @@ def align_reference_to_asr_lines(
         else:
             line_times.append(None)
 
-    # Use the reference's own timing as a fallback for unmatched lines (global
-    # median shift between predicted and reference timestamps).
-    shifts: List[float] = []
-    if reference.get("timed"):
-        for idx, line_obj in enumerate(ref_line_objs):
-            predicted = line_times[idx]
-            ref_time = line_obj.get("ref_time_ms")
-            if predicted is not None and ref_time is not None:
-                shifts.append(float(predicted) - float(ref_time))
-    median_shift = statistics.median(shifts) if shifts else None
-
-    for idx, line_obj in enumerate(ref_line_objs):
-        if line_times[idx] is None:
-            ref_time = line_obj.get("ref_time_ms")
-            if reference.get("timed") and ref_time is not None:
-                shift = median_shift if median_shift is not None else 0.0
-                line_times[idx] = max(0, _round_10(float(ref_time) + shift))
-
-    # Fill still-missing timestamps between known anchors.
+    # Fill unmatched reference lines from the matched ASR anchors.  Do not use
+    # original reference timestamps as standalone anchors (that made lines jump
+    # to stale original times when the reference timing was locally shifted).
     known_indices = [i for i, value in enumerate(line_times) if value is not None]
     if not known_indices:
-        # Should not happen when matched_tokens > 0, but keep safe.
         lines = split_asr_words_into_lines(words)
         return {
             "lines": lines,
@@ -588,43 +721,8 @@ def align_reference_to_asr_lines(
             "warning": "Reference lines had no usable timestamps; using ASR lines.",
             "mode": "asr_fallback",
         }
-
-    # Before first known anchor.
-    first_known = known_indices[0]
-    first_time = int(line_times[first_known] or 0)
-    if first_known > 0:
-        spacing = min(2000.0, max(300.0, first_time / float(first_known + 1)))
-        for idx in range(first_known - 1, -1, -1):
-            candidate = first_time - spacing * (first_known - idx)
-            line_times[idx] = max(0, _round_10(candidate))
-
-    # Between anchors.
-    for left_pos, right_pos in zip(known_indices, known_indices[1:]):
-        if right_pos - left_pos <= 1:
-            continue
-        left_time = int(line_times[left_pos] or 0)
-        right_time = int(line_times[right_pos] or 0)
-        span_lines = right_pos - left_pos
-        for offset in range(1, span_lines):
-            if line_times[left_pos + offset] is None:
-                fraction = offset / span_lines
-                candidate = left_time + (right_time - left_time) * fraction
-                line_times[left_pos + offset] = _round_10(candidate)
-
-    # After last known anchor: spread estimated tail lines over the remaining
-    # audio when the duration is known, otherwise use a steady 2s spacing.
-    last_known = known_indices[-1]
-    last_time = int(line_times[last_known] or 0)
-    tail_count = len(line_times) - 1 - last_known
-    if tail_count > 0:
-        if duration_ms and duration_ms > last_time:
-            spacing = (float(duration_ms) - float(last_time)) / float(tail_count + 1)
-            spacing = max(500.0, min(4000.0, spacing))
-        else:
-            spacing = 2000.0
-        for idx in range(last_known + 1, len(line_times)):
-            if line_times[idx] is None:
-                line_times[idx] = _round_10(last_time + spacing * (idx - last_known))
+    ref_times = [line_obj.get("ref_time_ms") for line_obj in ref_line_objs]
+    _fill_reference_line_times(line_times, ref_times, duration_ms)
 
     # Enforce non-negative, strictly increasing timestamps on the 10ms grid.
     prev_time = -10
@@ -812,41 +910,93 @@ class GpuPipeline:
         torch.backends.cuda.enable_math_sdp(True)
         self._torch = torch
 
-    def load(self, emit) -> None:
-        if self._loaded:
+    def load(self, emit, needed_keys: Optional[Sequence[str]] = None) -> None:
+        """Load htdemucs + only the Cohere model(s) needed for the current task.
+
+        Auto-align tasks request only the full 2.0 model.  Loading both models
+        when only one is needed wastes VRAM and makes accelerate offload
+        parameters to CPU/disk on unified-memory GPUs (causing constant SSD
+        reads and a large slowdown).
+        """
+        requested = [
+            key for key in (needed_keys or self.model_keys)
+            if key in self.model_specs
+        ]
+        if not requested:
+            requested = list(self.model_keys)
+        missing_models = [
+            key for key in requested
+            if key not in self._models or key not in self._processors
+        ]
+        extra_models = [key for key in list(self._models) if key not in requested]
+        need_separator = self._separator is None
+        if not need_separator and not missing_models and not extra_models:
+            self._loaded = True
             return
         t_load0 = time.perf_counter()
-        emit("loading_models", 2, "Loading GPU models (htdemucs + Cohere ASR)…")
         self._load_torch_flags()
-        import torch  # noqa: F401
-        from audio_separator.separator import Separator
-        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
-
-        self._separator = Separator(
-            output_dir=str(self.stems_dir),
-            output_format="WAV",
-            demucs_params={"shifts": 0, "overlap": 0.25},
-            log_level=30,
-        )
-        self._separator.load_model(model_filename="htdemucs.yaml")
-
-        for index, key in enumerate(self.model_keys):
-            spec = self.model_specs[key]
-            progress = min(14, 4 + index * 5)
-            emit(
-                "loading_models",
-                progress,
-                f"Loading {spec['label']} ({spec['id']})…",
+        torch = self._torch
+        if torch is None:
+            raise RuntimeError("Torch is not available")
+        # Free cached VRAM before loading/changing models.
+        try:
+            torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+        if need_separator:
+            emit("loading_models", 2, "Loading GPU models (htdemucs + Cohere ASR)…")
+            from audio_separator.separator import Separator
+            self._separator = Separator(
+                output_dir=str(self.stems_dir),
+                output_format="WAV",
+                demucs_params={"shifts": 0, "overlap": 0.25},
+                log_level=30,
             )
-            processor = AutoProcessor.from_pretrained(spec["id"])
-            model = AutoModelForSpeechSeq2Seq.from_pretrained(
-                spec["id"],
-                dtype=torch.float16,
-                device_map="auto",
-                use_kernels=False,
-            )
-            self._processors[key] = processor
-            self._models[key] = model
+            self._separator.load_model(model_filename="htdemucs.yaml")
+        if extra_models:
+            for key in extra_models:
+                self._models.pop(key, None)
+                self._processors.pop(key, None)
+            gc.collect()
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+        if missing_models:
+            from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+            for index, key in enumerate(requested):
+                if key not in missing_models:
+                    continue
+                spec = self.model_specs[key]
+                progress = min(14, 4 + index * 5)
+                emit(
+                    "loading_models",
+                    progress,
+                    f"Loading {spec['label']} ({spec['id']})…",
+                )
+                processor = AutoProcessor.from_pretrained(spec["id"])
+                # Explicit single-GPU placement: device_map="auto" can silently
+                # offload parameters to CPU/disk (meta device) on the BC-250
+                # unified-memory GPU, causing constant SSD reads and huge
+                # generation slowdowns.  Fail loudly instead of offloading.
+                model = AutoModelForSpeechSeq2Seq.from_pretrained(
+                    spec["id"],
+                    dtype=torch.float16,
+                    device_map={"": "cuda:0"},
+                    use_kernels=False,
+                )
+                meta_names = [
+                    name for name, param in model.named_parameters()
+                    if getattr(param, "device", None) is not None and param.device.type == "meta"
+                ]
+                if meta_names:
+                    raise RuntimeError(
+                        f"{spec['label']} has {len(meta_names)} parameters on meta/offloaded device; "
+                        "refusing slow CPU/disk offload"
+                    )
+                self._processors[key] = processor
+                self._models[key] = model
+                gc.collect()
         self._load_elapsed_s = time.perf_counter() - t_load0
         self._loaded = True
 
@@ -919,13 +1069,36 @@ class GpuPipeline:
             skip_special_tokens=True,
             audio_chunk_index=inputs["audio_chunk_index"],
         )[0]
-        timing = processor.align_word_timestamps(
-            [transcript],
-            result.alignment_logits,
-            inputs["attention_mask"],
-            language=lang_param,
-            audio_chunk_index=inputs["audio_chunk_index"],
-        )[0]
+        # Align each generated audio chunk separately so every chunk's CTC /
+        # boundary head is mapped with its exact chunk offset.  Passing one
+        # joined transcript makes the processor force-align across chunks,
+        # which can misplace repeated phrases and trigger boundary fallbacks.
+        try:
+            chunk_texts = processor.decode(
+                result.sequences,
+                skip_special_tokens=True,
+            )
+            if isinstance(chunk_texts, str):
+                chunk_texts = [chunk_texts]
+        except Exception:  # noqa: BLE001
+            chunk_texts = []
+        chunk_rows = len(getattr(result.alignment_logits, "word_timestamp_logits", []))
+        if chunk_texts and len(chunk_texts) == chunk_rows:
+            timing = processor.align_word_timestamps(
+                chunk_texts,
+                result.alignment_logits,
+                inputs["attention_mask"],
+                language=lang_param,
+                audio_chunk_index=inputs["audio_chunk_index"],
+            )[0]
+        else:
+            timing = processor.align_word_timestamps(
+                [transcript],
+                result.alignment_logits,
+                inputs["attention_mask"],
+                language=lang_param,
+                audio_chunk_index=inputs["audio_chunk_index"],
+            )[0]
         t_done = time.perf_counter()
         chunks = timing.get("chunks") or []
         words: List[Dict[str, Any]] = []
@@ -1017,8 +1190,6 @@ class GpuPipeline:
         }
 
     def process_task(self, task: Dict[str, Any], emit) -> Dict[str, Any]:
-        self.load(emit)
-        self._load_torch_flags()
         audio_path = str(task.get("audio_path") or "")
         if not Path(audio_path).is_file():
             raise RuntimeError(f"Audio file not found: {audio_path}")
@@ -1030,6 +1201,8 @@ class GpuPipeline:
         ]
         if not model_keys:
             model_keys = list(self.model_keys)
+        self.load(emit, needed_keys=model_keys)
+        self._load_torch_flags()
 
         emit("separating", 15, "Separating vocals (htdemucs on GPU)…")
         t_sep0 = time.perf_counter()

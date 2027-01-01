@@ -5558,6 +5558,7 @@ const autoAlignState = {
   searchTimer: null,
   initialized: false,
   lastAudioSongId: null,
+  lyricsCollectStatus: null,
 };
 
 function aalModeLabel(mode) {
@@ -5600,6 +5601,9 @@ function aalThresholdsFor(mode) {
 }
 
 function aalEstimateMethodLabel(method) {
+  if (method === 'lrclib_proportional_interpolation') return 'LRCLIB original-time proportion between reliable before/after';
+  if (method === 'lrclib_context_linear_interpolation') return 'local LRCLIB-time mapping from reliable context';
+  if (method === 'lrclib_proportional_extrapolation') return 'LRCLIB original-time extrapolation';
   if (method === 'before_after_average') return 'average of nearest reliable before/after';
   if (method === 'before_after_interpolation') return 'interpolated between reliable before/after';
   if (method === 'after_extrapolated') return 'extrapolated before first reliable line';
@@ -5873,6 +5877,11 @@ function aalRenderLineMapping(result, mode = 'rigid') {
         const bits = [];
         if (estimate.before_line_index != null) bits.push(`before line #${Number(estimate.before_line_index) + 1} ${esc(aalTs(estimate.before_time_ms))}`);
         if (estimate.after_line_index != null) bits.push(`after line #${Number(estimate.after_line_index) + 1} ${esc(aalTs(estimate.after_time_ms))}`);
+        if (estimate.before_original_time_ms != null && estimate.after_original_time_ms != null) {
+          bits.push(`LRCLIB ${esc(aalTs(estimate.before_original_time_ms))}→${esc(aalTs(estimate.after_original_time_ms))}`);
+        }
+        if (estimate.line_original_time_ms != null) bits.push(`line LRCLIB ${esc(aalTs(estimate.line_original_time_ms))}`);
+        if (estimate.original_fraction != null) bits.push(`original position ${Math.round(Number(estimate.original_fraction) * 100)}%`);
         if (estimate.spacing_ms != null) bits.push(`spacing ${esc(aalSignedMs(estimate.spacing_ms))}`);
         if (bits.length) estimateNote = `<div class="aal-line-words">Estimated from ${bits.join(' + ')} (${esc(aalEstimateMethodLabel(estimate.method))})</div>`;
       }
@@ -6110,7 +6119,7 @@ function renderAutoAlignDetail() {
       approveBox = nonrigid
         ? `<div class="aal-approve-box">
             <span class="aal-chip ok">overwrite timings</span>
-            <span class="aal-delta-hint">Saves the original lyric text with per-line calculated timestamps: reliable lines use their first 2.0 word; missing/low-confidence lines use the nearest reliable neighbors. Original timestamps are overwritten.</span>
+            <span class="aal-delta-hint">Saves the original lyric text with per-line calculated timestamps: reliable lines use their first 2.0 word; missing/low-confidence lines keep their LRCLIB original-time proportion between reliable neighbors (with local context extrapolation). Original timestamps are overwritten.</span>
             <button type="button" class="btn small primary" data-aal-action="approve">✓ Approve &amp; apply calculated timings</button>
           </div>`
         : `<div class="aal-approve-box">
@@ -6277,12 +6286,76 @@ async function refreshAutoAlignTasks(options = {}) {
   }
 }
 
+function renderLyricsCollectorStatus() {
+  const status = autoAlignState.lyricsCollectStatus;
+  const bar = $('#aal-lyrics-collect-bar');
+  const textEl = $('#aal-lyrics-collect-text');
+  const fill = $('#aal-lyrics-collect-progress');
+  const btn = $('#aal-collect-lyrics-btn');
+  const pauseBtn = $('#aal-lyrics-collect-pause');
+  const cancelBtn = $('#aal-lyrics-collect-cancel');
+  const lyricless = status && status.lyricless_songs != null ? Number(status.lyricless_songs) : null;
+  if (btn) {
+    const running = !!(status && status.running);
+    btn.disabled = running || lyricless === 0;
+    btn.textContent = running
+      ? 'Fetching lyrics…'
+      : (lyricless != null ? `✨ Fetch lyrics for all lyricless songs (${lyricless})` : '✨ Fetch lyrics for all lyricless songs');
+  }
+  if (!bar) return;
+  const active = !!(status && (status.running || status.paused));
+  const hasRun = !!(status && (Number(status.total || 0) > 0 || Number(status.processed || 0) > 0));
+  if (!status || (!active && !hasRun)) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  if (textEl) {
+    if (active) {
+      const bits = [
+        `${Number(status.processed) || 0}/${Number(status.total) || 0} processed`,
+        `found ${Number(status.found) || 0}`,
+        `not found ${Number(status.not_found) || 0}`,
+      ];
+      if (Number(status.errors)) bits.push(`${Number(status.errors)} errors`);
+      if (Number(status.skipped)) bits.push(`${Number(status.skipped)} already had lyrics`);
+      if (lyricless != null) bits.push(`${lyricless} lyricless left`);
+      if (status.paused) bits.push('Paused');
+      textEl.textContent = bits.join(' · ');
+    } else {
+      const bits = [
+        `Finished: found ${Number(status.found) || 0} of ${Number(status.total) || 0}`,
+        `not found ${Number(status.not_found) || 0}`,
+      ];
+      if (Number(status.errors)) bits.push(`${Number(status.errors)} errors`);
+      if (lyricless != null) bits.push(`${lyricless} lyricless songs remain`);
+      textEl.textContent = bits.join(' · ');
+    }
+  }
+  if (fill) fill.style.width = `${Math.max(0, Math.min(100, Number(status.percent) || 0))}%`;
+  if (pauseBtn) {
+    pauseBtn.disabled = !status.running;
+    pauseBtn.textContent = status.paused ? '▶ Resume' : '⏸ Pause';
+  }
+  if (cancelBtn) cancelBtn.disabled = !status.running;
+}
+
+async function refreshLyricsCollectorStatus(options = {}) {
+  try {
+    autoAlignState.lyricsCollectStatus = await api('/api/lyrics/collect-missing/status');
+    renderLyricsCollectorStatus();
+  } catch (err) {
+    if (!options.silent) showError(err);
+  }
+}
+
 async function pollAutoAlignLive(force = false) {
   if (!force && state.view !== 'auto-align') return;
   if (autoAlignState.pollBusy) return;
   autoAlignState.pollBusy = true;
   try {
     await refreshAutoAlignStatus({ silent: !force });
+    await refreshLyricsCollectorStatus({ silent: !force });
     if (!autoAlignState.status) return;
     await refreshAutoAlignTasks({ silent: !force });
   } catch (err) {
@@ -6346,6 +6419,7 @@ function exportAutoAlignApproved() {
 async function handleAutoAlignAction(action, target) {
   if (!action) return;
   if (autoAlignState.actionBusy && !['copy-shifted', 'refresh'].includes(action)) return;
+  let restoreButton = null;
   try {
     if (action === 'refresh') {
       await pollAutoAlignLive(true);
@@ -6364,6 +6438,65 @@ async function handleAutoAlignAction(action, target) {
       return;
     }
     autoAlignState.actionBusy = true;
+    if (action === 'collect-lyrics') {
+      const status = await api('/api/lyrics/collect-missing', { method: 'POST', body: {} });
+      autoAlignState.lyricsCollectStatus = status;
+      renderLyricsCollectorStatus();
+      if (status.running) {
+        toast(`Collecting lyrics for ${status.total || 0} lyricless song(s) (40 LRCLIB requests/min queue)…`, 'success', 3600);
+      } else {
+        toast('No lyricless songs found.', 'info', 2600);
+      }
+      return;
+    }
+    if (action === 'collect-lyrics-pause') {
+      const paused = !!(autoAlignState.lyricsCollectStatus && autoAlignState.lyricsCollectStatus.paused);
+      const status = await api(`/api/lyrics/collect-missing/${paused ? 'resume' : 'pause'}`, { method: 'POST', body: {} });
+      autoAlignState.lyricsCollectStatus = status;
+      renderLyricsCollectorStatus();
+      toast(paused ? 'Lyrics collector resumed.' : 'Lyrics collector paused after in-flight fetches.', 'info', 2400);
+      return;
+    }
+    if (action === 'collect-lyrics-cancel') {
+      const status = await api('/api/lyrics/collect-missing/cancel', { method: 'POST', body: {} });
+      autoAlignState.lyricsCollectStatus = status;
+      renderLyricsCollectorStatus();
+      toast('Stopping lyrics collector…', 'info', 2400);
+      return;
+    }
+    if (action === 'reset-all') {
+      const ok = window.confirm(
+        'FULL RESET: stop current auto-alignment/GPU work and delete ALL auto-align tasks, result files, ASR cache/results, temp stems, and reset lyrics saved by auto-align?\n\nThis cannot be undone. You can then rebuild the dataset from scratch.'
+      );
+      if (!ok) {
+        autoAlignState.actionBusy = false;
+        return;
+      }
+      const summary = await api('/api/auto-align/reset-all', { method: 'POST', body: {} });
+      if (summary.status) {
+        autoAlignState.status = summary.status;
+        renderAutoAlignStatus();
+      }
+      autoAlignState.selectedId = null;
+      autoAlignState.detail = null;
+      autoAlignState.selectedSig = '';
+      autoAlignState.tab = 'current';
+      autoAlignState.tasks = [];
+      autoAlignState.total = 0;
+      renderAutoAlignTaskList();
+      renderAutoAlignDetail();
+      await refreshLyricsCollectorStatus({ silent: true });
+      await pollAutoAlignLive(true);
+      toast(
+        `Full reset done · ${summary.deleted_auto_align_tasks || 0} auto-align tasks, ` +
+        `${summary.deleted_asr_tasks || 0} ASR tasks, ` +
+        `${(summary.removed_auto_align_results || 0) + (summary.removed_asr_results || 0)} result files deleted · ` +
+        `${summary.songs_lyrics_reset || 0} auto-align lyrics reset.`,
+        'success',
+        5000
+      );
+      return;
+    }
     if (action === 'start-all' || action === 'start-lyrics' || action === 'start-force') {
       const force = action === 'start-force';
       const runMode = autoAlignState.mode;
@@ -6372,21 +6505,35 @@ async function handleAutoAlignAction(action, target) {
         autoAlignState.actionBusy = false;
         return;
       }
+      const fetchMissingLyrics = action !== 'start-lyrics';
       const body = {
-        only_with_lyrics: action === 'start-lyrics',
+        only_with_lyrics: true,
+        fetch_missing_lyrics: fetchMissingLyrics,
         force,
         retry_rejected: false,
         mode: runMode,
       };
+      if (target && target.tagName === 'BUTTON') {
+        restoreButton = { el: target, text: target.textContent };
+        target.disabled = true;
+        target.textContent = fetchMissingLyrics ? 'Preparing lyrics…' : 'Queueing…';
+      }
       const summary = await api('/api/auto-align/enqueue-all', { method: 'POST', body });
       if (summary.status) {
         autoAlignState.status = summary.status;
         renderAutoAlignStatus();
       }
+      const lyricsBit = summary.fetched_lyrics
+        ? ` · fetched LRCLIB lyrics for ${summary.fetched_lyrics} song(s)`
+        : '';
+      const skippedNoLyricsBit = summary.skipped_no_lyrics
+        ? ` · ${summary.skipped_no_lyrics} without ${fetchMissingLyrics ? 'fetched' : 'stored'} lyrics skipped`
+        : '';
       toast(`Queued ${summary.enqueued || 0} song(s) for ${runLabel}` +
+        `${lyricsBit}` +
         `${summary.skipped_approved ? ` · ${summary.skipped_approved} already approved` : ''}` +
         `${summary.skipped_rejected ? ` · ${summary.skipped_rejected} rejected (use Retry rejected)` : ''}` +
-        `${summary.skipped_no_lyrics ? ` · ${summary.skipped_no_lyrics} without stored lyrics skipped` : ''}.`, 'success', 3600);
+        `${skippedNoLyricsBit}.`, 'success', 4200);
       if ((summary.enqueued || 0) > 0 && autoAlignState.tab !== 'current') {
         setAutoAlignTab('current');
       } else {
@@ -6508,6 +6655,10 @@ async function handleAutoAlignAction(action, target) {
     showError(err);
   } finally {
     autoAlignState.actionBusy = false;
+    if (restoreButton && restoreButton.el) {
+      restoreButton.el.disabled = false;
+      restoreButton.el.textContent = restoreButton.text;
+    }
   }
 }
 
