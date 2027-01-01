@@ -148,6 +148,34 @@ class AudioProvider:
 
         self.audio_handler = YoutubeDL(yt_dlp_options)
 
+    def close(self) -> None:
+        """Release the provider's yt-dlp handler and HTTP session.
+
+        ``YoutubeDL`` registers a logging handler on the global urllib3
+        logger that keeps a strong reference back to the ``YoutubeDL``.
+        Without calling ``close()`` every provider (including the temporary
+        one created per download inside ``Downloader.download_song``) roots
+        its ``YoutubeDL`` and ``requests`` sessions forever.
+        """
+        handler = getattr(self, "audio_handler", None)
+        if handler is not None:
+            closer = getattr(handler, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001 - best-effort teardown
+                    pass
+            progress_hooks = getattr(handler, "_progress_hooks", None)
+            if isinstance(progress_hooks, list):
+                progress_hooks.clear()
+            self.audio_handler = None
+        session = getattr(self, "session", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001 - best-effort teardown
+                pass
+
     def get_results(self, search_term: str, **kwargs) -> List[Result]:
         """
         Get results from audio provider.

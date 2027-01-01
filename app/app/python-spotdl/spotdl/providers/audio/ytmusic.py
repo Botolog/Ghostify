@@ -281,6 +281,35 @@ class YouTubeMusic(AudioProvider):
 
         return YTMusic()
 
+    @staticmethod
+    def _close_client(client: Any) -> None:
+        """Close a YTMusic client's requests session."""
+        session = getattr(client, "_session", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001 - best-effort teardown
+                pass
+
+    def _refresh_client(self) -> None:
+        """Replace the client, closing the old session to avoid leaks."""
+        try:
+            new_client = self._create_client()
+        except Exception:  # noqa: BLE001 - keep old client on refresh failure
+            return
+        old_client = getattr(self, "client", None)
+        self.client = new_client
+        if old_client is not None:
+            self._close_client(old_client)
+
+    def close(self) -> None:
+        """Release the client session and yt-dlp handler."""
+        client = getattr(self, "client", None)
+        if client is not None:
+            self._close_client(client)
+            self.client = None
+        super().close()
+
     def get_results(
         self, search_term: str, log_search_failures: bool = True, **kwargs
     ) -> List[Result]:
@@ -343,10 +372,7 @@ class YouTubeMusic(AudioProvider):
                     max(0.0, remaining),
                 )
                 time.sleep(sleep_for)
-                try:
-                    self.client = self._create_client()
-                except Exception:  # noqa: BLE001 - keep old client on refresh failure
-                    pass
+                self._refresh_client()
                 continue
 
             # Simplify results
@@ -410,6 +436,6 @@ class YouTubeMusic(AudioProvider):
                     attempt + 1,
                     self.SEARCH_ATTEMPTS,
                 )
-            self.client = self._create_client()
+            self._refresh_client()
 
         return []

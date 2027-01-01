@@ -660,6 +660,7 @@ class Downloader:
 
         # Initialize the progress tracker
         display_progress_tracker = self.progress_handler.get_new_tracker(song)
+        audio_downloader: Optional[Union[AudioProvider, Piped]] = None
 
         try:
             # Create the temp folder path
@@ -831,7 +832,6 @@ class Downloader:
             output_file.parent.mkdir(parents=True, exist_ok=True)
 
             # Initialize audio downloader
-            audio_downloader: Union[AudioProvider, Piped]
             if self.settings["audio_providers"][0] == "piped":
                 audio_downloader = Piped(
                     output_format=self.settings["format"],
@@ -1055,3 +1055,18 @@ class Downloader:
                 f"{song.url} - {exception.__class__.__name__}: {exception}"
             )
             return song, None
+        finally:
+            if audio_downloader is not None:
+                closer = getattr(audio_downloader, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:  # noqa: BLE001 - best-effort teardown
+                        pass
+                else:
+                    handler = getattr(audio_downloader, "audio_handler", None)
+                    if handler is not None:
+                        try:
+                            handler.close()
+                        except Exception:  # noqa: BLE001
+                            pass

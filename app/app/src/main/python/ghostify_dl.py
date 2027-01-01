@@ -1801,8 +1801,8 @@ def _thread_event_loop() -> Any:
 def _release_spotdl_downloader(downloader: Any) -> None:
     """Best-effort teardown of one spotdl ``Downloader``'s native resources.
 
-    Closes each audio provider's ``YoutubeDL`` (see
-    ``spotdl/providers/audio/base.py``) and the downloader's private asyncio
+    Closes each audio provider's ``YoutubeDL`` (and YTMusic/requests sessions;
+    see ``spotdl/providers/audio/base.py``) and the downloader's private asyncio
     event loop (created in ``spotdl/download/downloader.py``), then detaches the
     loop from this thread.  Never raises and is safe on a partially built object,
     because a single track may construct the primary *and* the YouTube-fallback
@@ -1812,21 +1812,42 @@ def _release_spotdl_downloader(downloader: Any) -> None:
         return
 
     for provider in list(getattr(downloader, "audio_providers", None) or []):
-        handler = getattr(provider, "audio_handler", None)
-        if handler is None:
-            continue
-        for closer_name in ("close", "__exit__"):
-            closer = getattr(handler, closer_name, None)
-            if not callable(closer):
-                continue
+        closer = getattr(provider, "close", None)
+        if callable(closer):
             try:
-                if closer_name == "__exit__":
-                    closer(None, None, None)
-                else:
-                    closer()
+                closer()
             except Exception:  # noqa: BLE001 - teardown must not raise
                 pass
-            break
+        handler = getattr(provider, "audio_handler", None)
+        if handler is not None:
+            for closer_name in ("close", "__exit__"):
+                closer = getattr(handler, closer_name, None)
+                if not callable(closer):
+                    continue
+                try:
+                    if closer_name == "__exit__":
+                        closer(None, None, None)
+                    else:
+                        closer()
+                except Exception:  # noqa: BLE001 - teardown must not raise
+                    pass
+                break
+            progress_hooks = getattr(handler, "_progress_hooks", None)
+            if isinstance(progress_hooks, list):
+                progress_hooks.clear()
+        session = getattr(provider, "session", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001 - teardown must not raise
+                pass
+
+    progress_handler = getattr(downloader, "progress_handler", None)
+    if progress_handler is not None:
+        try:
+            progress_handler.update_callback = None
+        except Exception:  # noqa: BLE001 - teardown must not raise
+            pass
 
     loop = getattr(downloader, "loop", None)
     if loop is None:
@@ -1843,6 +1864,38 @@ def _release_spotdl_downloader(downloader: Any) -> None:
             loop.close()
     except Exception:  # noqa: BLE001
         pass
+
+
+def _release_thread_local_providers() -> None:
+    """Close this thread's cached spotdl search providers.
+
+    ``_get_yt_provider`` / ``_get_youtube_fallback_provider`` keep a provider
+    per thread.  Its YTMusic ``requests.Session`` and yt-dlp ``YoutubeDL``
+    (which registers a urllib3 logging handler referencing itself) would
+    otherwise stay alive for the lifetime of a long-lived worker thread.
+    Safe on threads that never created them and never raises.
+    """
+    for attr in ("provider", "yt_fallback"):
+        provider = getattr(_worker_local, attr, None)
+        if provider is None:
+            continue
+        try:
+            setattr(_worker_local, attr, None)
+        except Exception:  # noqa: BLE001
+            pass
+        closer = getattr(provider, "close", None)
+        if callable(closer):
+            try:
+                closer()
+                continue
+            except Exception:  # noqa: BLE001 - teardown must not raise
+                pass
+        handler = getattr(provider, "audio_handler", None)
+        if handler is not None:
+            try:
+                handler.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 _KNOWN_EXCEPTION_KINDS = {
@@ -3413,6 +3466,7 @@ class TrackDownloader:
         # Release the spotdl Downloader: per-provider YoutubeDL handlers first,
         # then its private asyncio loop, then detach the loop from this thread.
         _release_spotdl_downloader(getattr(self, "_downloader", None))
+        _release_thread_local_providers()
 
         # Drop references so CPython can reclaim the native objects immediately
         # instead of at interpreter shutdown.
